@@ -2,6 +2,20 @@
 
 All notable changes to Pond are documented in this file.
 
+## [0.2.1] - 2026-12-06
+
+### Fixed
+- **Zero OS focus stealing during automation**:
+  - Intercept un-prevented `<a target="_blank">` anchor clicks at `window` bubble phase in `page-runtime.ts` (`POND_RT_VERSION = 3`) so Chromium never spawns a focus-stealing `NEW_FOREGROUND_TAB`; Pond opens the child URL silently via `chrome.tabs.create({ active: false })` inside the collapsed group while fully preserving page-level `e.preventDefault()`.
+  - Always attempt silent `Page.captureScreenshot` (plus silent repaint nudge) before falling back to `allow_focus` tab switching, eliminating unnecessary tab activation and group expansion when background screenshots already succeed silently.
+  - Seed per-window `lastNonPondActiveTabByWindow` on startup hydration and restore the user's tab (only when actually displaced) after native JS `alert`/`confirm`/`prompt` dialogs or un-intercepted `window.open()` popups.
+- **Zero accidental Pond tab-group expansion under heavy concurrency**:
+  - Spawn new agent tabs directly adjacent to the Pond group (`resolvePreferredTabPlacement` with explicit `windowId` & `index`), coalesce concurrent tab creations into a single `chrome.tabs.group({ tabIds: batch })` call, and apply `{ title, color, collapsed: true }` atomically in one `chrome.tabGroups.update` call before any `keepGroupFirst` move.
+  - Serialize all group mutations (`placeInGroup`, `keepGroupFirst`, `recount`, `collapse`) per window via `runGroupOp`, re-verify collapse after `tabGroups.move`, and guard against spontaneous Chromium re-expansion during Pond's programmatic window via `chrome.tabGroups.onUpdated` without interfering with manual user clicks.
+- **Orphaned Pond tab recovery & live diagnostics**:
+  - Re-adopt tabs left inside `Pond` groups across extension reloads into `tabsById` during hydration so `tabs_list` stays accurate and idle recycling prevents unbounded tab accumulation.
+  - Include read-only `groups` (`collapsed`, `tabCount`) and `windows` (`focused`, `state`, `alwaysOnTop`) metadata in `tabs_list` responses, plus immediate recount sync after `fetch_many` and `tabs_group_close`.
+
 ## [0.2.0] - 2026-12-05
 
 ### Performance
