@@ -390,6 +390,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   hub.handleTabRemoved(tabId);
 });
 
+if (chrome.tabGroups?.onUpdated) {
+  chrome.tabGroups.onUpdated.addListener((group) => {
+    hub.handleTabGroupUpdated(group);
+  });
+}
+
 if (chrome.tabGroups?.onRemoved) {
   chrome.tabGroups.onRemoved.addListener((group) => {
     hub.handleTabGroupRemoved(group.id);

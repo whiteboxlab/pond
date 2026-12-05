@@ -164,4 +164,51 @@ describe("Pond compiled-once page runtime (accuracy & perf)", () => {
     const settled = await rt.waitForDomSettle(80, 400, 0);
     expect(settled.settled).toBe(true);
   });
+
+  it("intercepts target=_blank anchor clicks silently without suppressing page-level preventDefault", async () => {
+    document.body.innerHTML = `
+      <a id="blank-normal" href="https://example.com/new-tab" target="_blank">Open External</a>
+      <a id="blank-guarded" href="https://example.com/blocked" target="_blank">SPA Guarded</a>
+    `;
+    const normal = document.getElementById("blank-normal") as HTMLAnchorElement;
+    const guarded = document.getElementById("blank-guarded") as HTMLAnchorElement;
+    stubRect(normal, { width: 120, height: 30, left: 20, top: 20 });
+    stubRect(guarded, { width: 120, height: 30, left: 20, top: 80 });
+
+    let pageSawGuarded = false;
+    guarded.addEventListener("click", (ev) => {
+      pageSawGuarded = true;
+      ev.preventDefault();
+    });
+
+    const rt = getRt();
+
+    // 1. Normal target=_blank via fallbackClick: default navigation suppressed, href returned for silent chrome.tabs.create
+    const box1 = await rt.resolveTarget("#blank-normal", false, false, false, false, 300);
+    expect(box1.found).toBe(true);
+    const fb1 = rt.fallbackClick(box1.handleId!);
+    expect(fb1.clicked).toBe(true);
+    expect(fb1.defaultPrevented).toBe(false);
+    expect(fb1.blankHref).toBe("https://example.com/new-tab");
+
+    // 2. Normal target=_blank via armed click probe (simulated CDP mouse click)
+    const box1b = await rt.resolveTarget("#blank-normal", false, false, false, false, 300, "click");
+    const ev1 = new MouseEvent("click", { bubbles: true, cancelable: true });
+    normal.dispatchEvent(ev1);
+    expect(ev1.defaultPrevented).toBe(true); // Chromium NEW_FOREGROUND_TAB prevented!
+    const probe1 = rt.readClickProbe();
+    expect(probe1.delivered).toBe(true);
+    expect(probe1.defaultPrevented).toBe(false); // Page did NOT prevent it; Pond hijacked silently
+    expect(probe1.interceptedBlankHref).toBe("https://example.com/new-tab");
+
+    // 3. Page-guarded preventDefault target=_blank: respects page preventDefault, no blankHref opened
+    const box2 = await rt.resolveTarget("#blank-guarded", false, false, false, false, 300, "click");
+    const ev2 = new MouseEvent("click", { bubbles: true, cancelable: true });
+    guarded.dispatchEvent(ev2);
+    expect(pageSawGuarded).toBe(true);
+    const probe2 = rt.readClickProbe();
+    expect(probe2.delivered).toBe(true);
+    expect(probe2.defaultPrevented).toBe(true);
+    expect(probe2.interceptedBlankHref).toBeUndefined();
+  });
 });

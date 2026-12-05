@@ -374,6 +374,11 @@ async function main() {
         listDuringConc.pondGroupCount <= 1,
         `Expected at most 1 Pond tab group under 5-way concurrency, got ${listDuringConc.pondGroupCount}`,
       );
+      if (Array.isArray(listDuringConc.groups)) {
+        for (const g of listDuringConc.groups) {
+          assert(g.collapsed === true, `Pond group "${g.title}" expanded unexpectedly under 5-way concurrency`);
+        }
+      }
       await Promise.all(sessions.map((s) => client.cmd("tabs_group_close", { session: s })));
       return `401/403 + 3 schemes + 5 concurrent sessions in ${listDuringConc.pondGroupCount} group`;
     });
@@ -509,8 +514,14 @@ async function main() {
       assert(fetched.items[2].text.includes("# Precision Guide"), "Item 2 content mismatch");
       assert(fetched.items[3].ok === false && fetched.items[3].error.toLowerCase().includes("blocked"), "Item 3 should report blocked");
 
-      const afterTabs = (await client.cmd("tabs_list", {})).tabs.length;
+      const afterList = await client.cmd("tabs_list", {});
+      const afterTabs = afterList.tabs.length;
       assert(afterTabs === beforeTabs, `fetch_many leaked tabs: before=${beforeTabs}, after=${afterTabs}`);
+      if (Array.isArray(afterList.groups)) {
+        for (const g of afterList.groups) {
+          assert(g.collapsed === true, `Pond group "${g.title}" expanded unexpectedly after fetch_many`);
+        }
+      }
       return `3/4 ok in parallel, 0 leaked tabs`;
     });
   } finally {

@@ -64,6 +64,22 @@ export interface OpenedChildTab {
   session: string;
 }
 
+export interface PondGroupSummary {
+  id: number;
+  windowId: number;
+  title: string;
+  collapsed: boolean;
+  tabCount: number;
+}
+
+export interface PondWindowSummary {
+  id: number;
+  focused: boolean;
+  state: string;
+  type: string;
+  alwaysOnTop: boolean;
+}
+
 export type WaitUntilMode = "domcontentloaded" | "load" | "networkidle" | "commit";
 export type CompositorState = "unknown" | "active" | "suspended";
 
@@ -123,6 +139,10 @@ export class DebuggerHub {
   private sessionTabId = new Map<string, number>();
   private groupIdsByWindow = new Map<number, number>();
   private groupLocksByWindow = new Map<number, Promise<void>>();
+  private pendingGroupTabsByWindow = new Map<number, Set<number>>();
+  private pendingGroupWaitersByWindow = new Map<number, Array<() => void>>();
+  private suppressExpandUntilByGroup = new Map<number, number>();
+  private lastNonPondActiveTabByWindow = new Map<number, number>();
   private keepFirstTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private recountTimer: ReturnType<typeof setTimeout> | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
@@ -170,14 +190,12 @@ export class DebuggerHub {
     try {
       const data = await chrome.storage.session.get(SESSION_STATE_KEY);
       const saved = data[SESSION_STATE_KEY] as PersistedHubState | undefined;
-      if (!saved) return;
 
-      for (const [winId, grpId] of saved.groupIds || []) {
+      for (const [winId, grpId] of saved?.groupIds || []) {
         this.groupIdsByWindow.set(winId, grpId);
       }
 
-      // Parallelize tab liveness queries instead of serializing N roundtrips
-      const records = saved.tabs || [];
+      const records = saved?.tabs || [];
       await Promise.all(
         records.map(async (rec) => {
           try {
@@ -205,6 +223,49 @@ export class DebuggerHub {
           }
         }),
       );
+
+      // Re-adopt any orphaned tabs already sitting in Pond tab groups (e.g. after extension reload)
+      // so tabs_list stays honest and idle recycling prevents unbounded group accumulation.
+      if (chrome.tabGroups?.query && chrome.tabs?.query) {
+        const pondGroups = (await chrome.tabGroups.query({}).catch(() => [])).filter((g) =>
+          isPondGroupTitle(g.title),
+        );
+        const pondGroupIds = new Set(pondGroups.map((g) => g.id));
+        for (const grp of pondGroups) {
+          if (!this.groupIdsByWindow.has(grp.windowId)) {
+            this.groupIdsByWindow.set(grp.windowId, grp.id);
+          }
+          const grpTabs = await chrome.tabs.query({ groupId: grp.id }).catch(() => []);
+          for (const t of grpTabs) {
+            if (t.id !== undefined && !this.tabsById.has(t.id)) {
+              this.tabsById.set(t.id, {
+                tabId: t.id,
+                session: "recovered",
+                adopted: false,
+                attached: false,
+                handoffActive: false,
+                grouped: true,
+                lastUsedAt: Date.now(),
+              });
+            }
+          }
+        }
+
+        // Seed lastNonPondActiveTabByWindow so dialog/popup restoration knows the user's tab immediately
+        const activeTabs = await chrome.tabs.query({ active: true }).catch(() => []);
+        for (const at of activeTabs) {
+          if (
+            at.id !== undefined &&
+            at.windowId !== undefined &&
+            !pondGroupIds.has(at.groupId)
+          ) {
+            const rec = this.tabsById.get(at.id);
+            if (!rec || rec.adopted) {
+              this.lastNonPondActiveTabByWindow.set(at.windowId, at.id);
+            }
+          }
+        }
+      }
       this.schedulePersistSessionState();
     } catch {
       // Non-fatal: start fresh in memory
@@ -667,6 +728,34 @@ export class DebuggerHub {
     } catch {
       // Dialog may already have been closed by user or navigation
     }
+
+    // If Chromium's tab-modal dialog forcibly activated a background Pond tab & expanded its group,
+    // immediately restore the user's previous tab and re-collapse the Pond group.
+    const rec = this.tabsById.get(tabId);
+    if (rec && !rec.adopted && !rec.handoffActive && typeof chrome !== "undefined" && chrome.tabs?.get) {
+      try {
+        const info = await chrome.tabs.get(tabId);
+        if (info.active && info.windowId !== undefined) {
+          const prevUserTabId = this.lastNonPondActiveTabByWindow.get(info.windowId);
+          if (prevUserTabId !== undefined && prevUserTabId !== tabId) {
+            const prevExists = await chrome.tabs.get(prevUserTabId).catch(() => null);
+            if (prevExists && !prevExists.active) {
+              await chrome.tabs.update(prevUserTabId, { active: true }).catch(() => {});
+            }
+          }
+          if (
+            info.groupId !== undefined &&
+            chrome.tabGroups !== undefined &&
+            info.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+          ) {
+            this.markProgrammaticGroupChange(info.groupId, 1200);
+          }
+          await this.collapseWindowGroupsUnlessActive(info.windowId);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 
   // ---------- Tab Lifecycle Events ----------
@@ -704,14 +793,36 @@ export class DebuggerHub {
       this.compositorStates.set(tabId, "active");
     }
     void this.ensureHydrated().then(async () => {
-      if (!this.settings.autoCollapseGroup || !chrome.tabGroups?.query) return;
       const activeTab = await chrome.tabs.get(tabId).catch(() => undefined);
       const activeGroupId = activeTab?.groupId;
       const groups = await this.findPondGroupsInWindow(windowId);
-      for (const grp of groups) {
-        if (grp.id === activeGroupId) continue;
-        await this.collapseGroupUnlessActive(grp.id);
+      const inPondGroup = groups.some((g) => g.id === activeGroupId);
+      const rec = this.tabsById.get(tabId);
+      if (!inPondGroup && (!rec || rec.adopted)) {
+        this.lastNonPondActiveTabByWindow.set(windowId, tabId);
       }
+      if (!this.settings.autoCollapseGroup || !chrome.tabGroups?.query) return;
+      await this.runGroupOp(windowId, async () => {
+        for (const grp of groups) {
+          if (grp.id === activeGroupId) continue;
+          await this.collapseGroupUnlessActiveLocked(grp.id);
+        }
+      });
+    });
+  }
+
+  handleTabGroupUpdated(group: chrome.tabGroups.TabGroup): void {
+    if (!this.settings.autoCollapseGroup || group.collapsed) return;
+    if (!isPondGroupTitle(group.title) && this.groupIdsByWindow.get(group.windowId) !== group.id) {
+      return;
+    }
+    const suppressUntil = this.suppressExpandUntilByGroup.get(group.id) ?? 0;
+    if (Date.now() > suppressUntil) {
+      // Outside Pond's programmatic window: user manually clicked the Pond group chip; respect it.
+      return;
+    }
+    void this.runGroupOp(group.windowId, async () => {
+      await this.collapseGroupUnlessActiveLocked(group.id);
     });
   }
 
@@ -739,6 +850,7 @@ export class DebuggerHub {
   }
 
   handleTabGroupRemoved(groupId: number): void {
+    this.suppressExpandUntilByGroup.delete(groupId);
     let changed = false;
     for (const [winId, gid] of this.groupIdsByWindow.entries()) {
       if (gid === groupId) {
@@ -882,10 +994,96 @@ export class DebuggerHub {
     return this.createTabForSession(session, url);
   }
 
+  async createChildTabSilently(
+    openerTabId: number,
+    url: string,
+    session: string,
+    explicitWindowId?: number,
+  ): Promise<number> {
+    await this.ensureHydrated();
+    const placement = await this.resolvePreferredTabPlacement(explicitWindowId);
+    const created = await chrome.tabs.create({
+      url,
+      active: false,
+      openerTabId,
+      ...(placement.windowId !== undefined ? { windowId: placement.windowId } : {}),
+      ...(placement.index !== undefined ? { index: placement.index } : {}),
+    });
+    if (created.id === undefined) {
+      throw new Error("Chrome failed to create background child tab");
+    }
+    this.registerOpenedChild(
+      openerTabId,
+      created.id,
+      created.windowId ?? placement.windowId,
+      session,
+    );
+    await this.placeInGroup(created.id, created.windowId ?? placement.windowId);
+    return created.id;
+  }
+
+  private async resolvePreferredTabPlacement(
+    explicitWindowId?: number,
+  ): Promise<{ windowId?: number; index?: number }> {
+    if (typeof chrome === "undefined" || !chrome.tabs?.query) return {};
+    let targetWindowId: number | undefined;
+
+    if (explicitWindowId !== undefined && chrome.windows?.get) {
+      const win = await chrome.windows.get(explicitWindowId).catch(() => undefined);
+      if (win && win.type !== "popup" && win.id !== undefined) {
+        targetWindowId = win.id;
+      }
+    }
+
+    if (targetWindowId === undefined && chrome.windows?.getAll) {
+      const normalWindows = await chrome.windows
+        .getAll({ windowTypes: ["normal"] })
+        .catch(() => [] as chrome.windows.Window[]);
+      const existingPondWin = normalWindows.find(
+        (w) => w.id !== undefined && this.groupIdsByWindow.has(w.id),
+      );
+      if (existingPondWin?.id !== undefined) {
+        targetWindowId = existingPondWin.id;
+      } else {
+        const focused = normalWindows.find((w) => w.focused && w.id !== undefined);
+        const nonMin = normalWindows.find((w) => w.state !== "minimized" && w.id !== undefined);
+        targetWindowId = focused?.id ?? nonMin?.id ?? normalWindows[0]?.id;
+      }
+    }
+
+    if (targetWindowId === undefined) return {};
+
+    try {
+      const tabs = await chrome.tabs.query({ windowId: targetWindowId });
+      const pinned = tabs.filter((t) => t.pinned).length;
+      let groupId = this.groupIdsByWindow.get(targetWindowId);
+      if (groupId === undefined) {
+        const groups = await this.findPondGroupsInWindow(targetWindowId);
+        if (groups.length > 0) {
+          groupId = groups[0].id;
+          this.groupIdsByWindow.set(targetWindowId, groupId);
+        }
+      }
+      if (groupId !== undefined) {
+        const groupTabs = tabs.filter((t) => t.groupId === groupId);
+        if (groupTabs.length > 0) {
+          const maxIndex = Math.max(...groupTabs.map((t) => t.index));
+          return { windowId: targetWindowId, index: maxIndex + 1 };
+        }
+      }
+      return { windowId: targetWindowId, index: pinned };
+    } catch {
+      return { windowId: targetWindowId };
+    }
+  }
+
   private async createTabForSession(session: string, initialUrl: string): Promise<number> {
+    const placement = await this.resolvePreferredTabPlacement();
     const created = await chrome.tabs.create({
       url: initialUrl,
       active: false,
+      ...(placement.windowId !== undefined ? { windowId: placement.windowId } : {}),
+      ...(placement.index !== undefined ? { index: placement.index } : {}),
     });
     if (created.id === undefined) {
       throw new Error("Chrome failed to create tab");
@@ -995,6 +1193,14 @@ export class DebuggerHub {
       // already detached
     }
     if (forceClose || (rec && !rec.adopted)) {
+      const infoBefore = await chrome.tabs.get(tabId).catch(() => null);
+      if (
+        infoBefore?.groupId !== undefined &&
+        chrome.tabGroups !== undefined &&
+        infoBefore.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+      ) {
+        this.markProgrammaticGroupChange(infoBefore.groupId, 900);
+      }
       this.closingTabIds.add(tabId);
       try {
         await chrome.tabs.remove(tabId);
@@ -1102,6 +1308,21 @@ export class DebuggerHub {
   }
 
   // ---------- Tab Group Styling & Auto-Collapse ----------
+  private markProgrammaticGroupChange(groupId: number, durationMs = 1200): void {
+    const nextUntil = Date.now() + durationMs;
+    const prev = this.suppressExpandUntilByGroup.get(groupId) ?? 0;
+    if (nextUntil > prev) {
+      this.suppressExpandUntilByGroup.set(groupId, nextUntil);
+    }
+  }
+
+  private async runGroupOp(windowId: number, fn: () => Promise<void>): Promise<void> {
+    const prev = this.groupLocksByWindow.get(windowId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.groupLocksByWindow.set(windowId, next);
+    await next;
+  }
+
   async countPondGroups(): Promise<number> {
     if (typeof chrome === "undefined" || !chrome.tabGroups?.query) return 0;
     try {
@@ -1112,11 +1333,69 @@ export class DebuggerHub {
     }
   }
 
+  async getTabGroupTelemetry(): Promise<{
+    pondGroupCount: number;
+    groups: PondGroupSummary[];
+    windows: PondWindowSummary[];
+  }> {
+    const groups: PondGroupSummary[] = [];
+    const windows: PondWindowSummary[] = [];
+
+    if (typeof chrome !== "undefined" && chrome.tabGroups?.query) {
+      try {
+        const allGroups = (await chrome.tabGroups.query({})).filter((g) =>
+          isPondGroupTitle(g.title),
+        );
+        const tabsCounts = await Promise.all(
+          allGroups.map((g) =>
+            chrome.tabs
+              .query({ groupId: g.id })
+              .then((t) => t.length)
+              .catch(() => 0),
+          ),
+        );
+        for (let i = 0; i < allGroups.length; i += 1) {
+          const g = allGroups[i];
+          groups.push({
+            id: g.id,
+            windowId: g.windowId,
+            title: g.title || "",
+            collapsed: Boolean(g.collapsed),
+            tabCount: tabsCounts[i] ?? 0,
+          });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    if (typeof chrome !== "undefined" && chrome.windows?.getAll) {
+      try {
+        const wins = await chrome.windows.getAll({});
+        for (const w of wins) {
+          if (w.id === undefined) continue;
+          windows.push({
+            id: w.id,
+            focused: Boolean(w.focused),
+            state: w.state || "normal",
+            type: w.type || "normal",
+            alwaysOnTop: Boolean(w.alwaysOnTop),
+          });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    return { pondGroupCount: groups.length, groups, windows };
+  }
+
   async expandTabGroup(tabId: number): Promise<void> {
     if (typeof chrome === "undefined" || !chrome.tabGroups?.update) return;
     try {
       const tab = await chrome.tabs.get(tabId);
       if (tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+        this.suppressExpandUntilByGroup.delete(tab.groupId);
         await chrome.tabGroups.update(tab.groupId, { collapsed: false });
       }
     } catch {
@@ -1128,8 +1407,14 @@ export class DebuggerHub {
     if (typeof chrome === "undefined" || !chrome.tabGroups?.get) return;
     try {
       const tab = await chrome.tabs.get(tabId);
-      if (tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
-        await this.collapseGroupUnlessActive(tab.groupId);
+      if (
+        tab.windowId !== undefined &&
+        tab.groupId !== undefined &&
+        tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+      ) {
+        await this.runGroupOp(tab.windowId, async () => {
+          await this.collapseGroupUnlessActiveLocked(tab.groupId);
+        });
       }
     } catch {
       // Non-fatal
@@ -1138,10 +1423,12 @@ export class DebuggerHub {
 
   async collapseWindowGroupsUnlessActive(windowId: number): Promise<void> {
     if (!this.settings.autoCollapseGroup) return;
-    const groups = await this.findPondGroupsInWindow(windowId);
-    for (const grp of groups) {
-      await this.collapseGroupUnlessActive(grp.id);
-    }
+    await this.runGroupOp(windowId, async () => {
+      const groups = await this.findPondGroupsInWindow(windowId);
+      for (const grp of groups) {
+        await this.collapseGroupUnlessActiveLocked(grp.id);
+      }
+    });
   }
 
   async syncAllGroupsAppearance(): Promise<void> {
@@ -1149,8 +1436,9 @@ export class DebuggerHub {
     try {
       const groups = (await chrome.tabGroups.query({})).filter((g) => isPondGroupTitle(g.title));
       for (const grp of groups) {
-        await this.syncGroupAppearance(grp.id, true);
-        await this.collapseGroupUnlessActive(grp.id);
+        await this.runGroupOp(grp.windowId, async () => {
+          await this.syncAndCollapseGroupLocked(grp.windowId, grp.id, true);
+        });
       }
     } catch {
       // Non-fatal
@@ -1175,13 +1463,35 @@ export class DebuggerHub {
       setTimeout(() => {
         this.keepFirstTimers.delete(windowId);
         void this.ensureHydrated().then(async () => {
-          const groupId = this.groupIdsByWindow.get(windowId);
-          if (groupId !== undefined) {
-            await this.keepGroupFirst(windowId, groupId);
-          }
+          await this.runGroupOp(windowId, async () => {
+            const groupId = this.groupIdsByWindow.get(windowId);
+            if (groupId !== undefined) {
+              await this.keepGroupFirstLocked(windowId, groupId);
+            }
+          });
         });
       }, 150),
     );
+  }
+
+  async recountGroupsNow(): Promise<void> {
+    if (typeof chrome === "undefined" || !chrome.tabGroups?.query) return;
+    if (this.recountTimer) {
+      clearTimeout(this.recountTimer);
+      this.recountTimer = undefined;
+    }
+    try {
+      const groups = await chrome.tabGroups.query({});
+      for (const grp of groups) {
+        if (isPondGroupTitle(grp.title)) {
+          await this.runGroupOp(grp.windowId, async () => {
+            await this.syncAndCollapseGroupLocked(grp.windowId, grp.id, false);
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
   }
 
   private scheduleRecountGroups(): void {
@@ -1194,7 +1504,9 @@ export class DebuggerHub {
         .then(async (groups) => {
           for (const grp of groups) {
             if (isPondGroupTitle(grp.title)) {
-              await this.syncGroupAppearance(grp.id, false);
+              await this.runGroupOp(grp.windowId, async () => {
+                await this.syncAndCollapseGroupLocked(grp.windowId, grp.id, false);
+              });
             }
           }
         })
@@ -1202,7 +1514,65 @@ export class DebuggerHub {
     }, 120);
   }
 
-  private async keepGroupFirst(windowId: number, groupId: number): Promise<void> {
+  private async shouldCollapseGroup(windowId: number, groupId: number): Promise<boolean> {
+    if (!this.settings.autoCollapseGroup) return false;
+    const [[active], groupTabs] = await Promise.all([
+      chrome.tabs.query({ active: true, windowId }),
+      chrome.tabs.query({ groupId }),
+    ]);
+    if (active?.groupId === groupId) return false;
+    const needsOpen = groupTabs.some(
+      (t) => t.id !== undefined && this.tabsById.get(t.id)?.handoffActive === true,
+    );
+    return !needsOpen;
+  }
+
+  // Atomic single-IPC update: sets title, optional color, AND collapsed:true in ONE chrome.tabGroups.update!
+  private async syncAndCollapseGroupLocked(
+    windowId: number,
+    groupId: number,
+    includeColor: boolean,
+  ): Promise<boolean> {
+    if (typeof chrome === "undefined" || !chrome.tabGroups?.get) return false;
+    try {
+      const [group, groupTabs, [active]] = await Promise.all([
+        chrome.tabGroups.get(groupId),
+        chrome.tabs.query({ groupId }),
+        chrome.tabs.query({ active: true, windowId }),
+      ]);
+      if (groupTabs.length === 0) return false;
+
+      const needsOpen =
+        active?.groupId === groupId ||
+        groupTabs.some(
+          (t) => t.id !== undefined && this.tabsById.get(t.id)?.handoffActive === true,
+        );
+      const wantCollapse = this.settings.autoCollapseGroup && !needsOpen;
+
+      const desiredTitle = formatPondGroupTitle(groupTabs.length);
+      const update: chrome.tabGroups.UpdateProperties = {};
+      if (group.title !== desiredTitle) {
+        update.title = desiredTitle;
+      }
+      if (includeColor && group.color !== this.settings.groupColor) {
+        update.color = this.settings.groupColor;
+      }
+      if (wantCollapse && !group.collapsed) {
+        update.collapsed = true;
+      }
+      if (Object.keys(update).length > 0) {
+        if (wantCollapse) {
+          this.markProgrammaticGroupChange(groupId, 1200);
+        }
+        await chrome.tabGroups.update(groupId, update);
+      }
+      return wantCollapse;
+    } catch {
+      return false;
+    }
+  }
+
+  private async keepGroupFirstLocked(windowId: number, groupId: number): Promise<void> {
     if (typeof chrome === "undefined" || !chrome.tabGroups?.move) return;
     try {
       const tabs = await chrome.tabs.query({ windowId });
@@ -1213,36 +1583,17 @@ export class DebuggerHub {
         .slice(pinned, pinned + groupTabs.length)
         .every((t) => t.groupId === groupId);
       if (!alreadyFirst) {
+        this.markProgrammaticGroupChange(groupId, 1200);
         await chrome.tabGroups.move(groupId, { index: pinned });
+        // Re-assert collapse immediately in case tabGroups.move expanded the group
+        await this.collapseGroupUnlessActiveLocked(groupId);
       }
     } catch {
       // Non-fatal
     }
   }
 
-  private async syncGroupAppearance(groupId: number, includeColor: boolean): Promise<void> {
-    if (typeof chrome === "undefined" || !chrome.tabGroups?.get) return;
-    try {
-      const group = await chrome.tabGroups.get(groupId);
-      const tabs = await chrome.tabs.query({ groupId });
-      if (tabs.length === 0) return;
-      const desiredTitle = formatPondGroupTitle(tabs.length);
-      const update: chrome.tabGroups.UpdateProperties = {};
-      if (group.title !== desiredTitle) {
-        update.title = desiredTitle;
-      }
-      if (includeColor && group.color !== this.settings.groupColor) {
-        update.color = this.settings.groupColor;
-      }
-      if (Object.keys(update).length > 0) {
-        await chrome.tabGroups.update(groupId, update);
-      }
-    } catch {
-      // Group may have been closed
-    }
-  }
-
-  private async collapseGroupUnlessActive(groupId: number): Promise<void> {
+  private async collapseGroupUnlessActiveLocked(groupId: number): Promise<void> {
     if (
       !this.settings.autoCollapseGroup ||
       typeof chrome === "undefined" ||
@@ -1253,13 +1604,8 @@ export class DebuggerHub {
     try {
       const group = await chrome.tabGroups.get(groupId);
       if (group.collapsed) return;
-      const [active] = await chrome.tabs.query({ active: true, windowId: group.windowId });
-      if (active?.groupId === groupId) return;
-      const groupTabs = await chrome.tabs.query({ groupId });
-      const needsOpen = groupTabs.some(
-        (t) => t.id !== undefined && this.tabsById.get(t.id)?.handoffActive === true,
-      );
-      if (needsOpen) return;
+      if (!(await this.shouldCollapseGroup(group.windowId, groupId))) return;
+      this.markProgrammaticGroupChange(groupId, 1000);
       await chrome.tabGroups.update(groupId, { collapsed: true });
     } catch {
       // Group may have been closed
@@ -1268,20 +1614,61 @@ export class DebuggerHub {
 
   private async placeInGroup(tabId: number, windowId?: number): Promise<void> {
     if (!chrome.tabs.group || !chrome.tabGroups || windowId === undefined) return;
-    const prev = this.groupLocksByWindow.get(windowId) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(() => this.placeInGroupSerial(tabId, windowId));
-    this.groupLocksByWindow.set(windowId, next);
-    await next;
+    let pending = this.pendingGroupTabsByWindow.get(windowId);
+    const shouldSchedule = !pending || pending.size === 0;
+    if (!pending) {
+      pending = new Set<number>();
+      this.pendingGroupTabsByWindow.set(windowId, pending);
+    }
+    pending.add(tabId);
+
+    const donePromise = new Promise<void>((resolve) => {
+      const list = this.pendingGroupWaitersByWindow.get(windowId) ?? [];
+      list.push(resolve);
+      this.pendingGroupWaitersByWindow.set(windowId, list);
+    });
+
+    if (shouldSchedule) {
+      void this.runGroupOp(windowId, async () => {
+        await this.flushPendingGroupBatchLocked(windowId);
+      });
+    }
+    await donePromise;
   }
 
-  private async placeInGroupSerial(tabId: number, windowId: number): Promise<void> {
+  private async flushPendingGroupBatchLocked(windowId: number): Promise<void> {
+    const pendingSet = this.pendingGroupTabsByWindow.get(windowId);
+    const waiters = this.pendingGroupWaitersByWindow.get(windowId) ?? [];
+    this.pendingGroupWaitersByWindow.delete(windowId);
+    if (!pendingSet || pendingSet.size === 0) {
+      for (const resolve of waiters) resolve();
+      return;
+    }
+    const batch = Array.from(pendingSet);
+    pendingSet.clear();
+
     try {
       if (chrome.windows?.get) {
         const win = await chrome.windows.get(windowId).catch(() => undefined);
         if (win?.type === "popup") return;
       }
+
+      // Filter to tabs that still exist, belong to this window, and weren't pinned/adopted by user
+      const liveTabs = (
+        await Promise.all(
+          batch.map(async (id) => {
+            const rec = this.tabsById.get(id);
+            if (rec?.adopted) return null;
+            const info = await chrome.tabs.get(id).catch(() => null);
+            if (!info || info.id === undefined || info.pinned || info.windowId !== windowId) {
+              return null;
+            }
+            return info.id;
+          }),
+        )
+      ).filter((id): id is number => id !== null);
+
+      if (liveTabs.length === 0) return;
 
       let groupId = this.groupIdsByWindow.get(windowId);
       if (groupId !== undefined) {
@@ -1306,26 +1693,37 @@ export class DebuggerHub {
       }
 
       if (groupId !== undefined) {
-        await chrome.tabs.group({ tabIds: tabId, groupId });
+        this.markProgrammaticGroupChange(groupId, 1400);
+        await chrome.tabs.group({ tabIds: liveTabs, groupId });
       } else {
         groupId = await chrome.tabs.group({
-          tabIds: tabId,
+          tabIds: liveTabs,
           createProperties: { windowId },
         });
         this.groupIdsByWindow.set(windowId, groupId);
       }
+      this.markProgrammaticGroupChange(groupId, 1400);
 
-      const rec = this.tabsById.get(tabId);
-      if (rec) rec.grouped = true;
+      for (const id of liveTabs) {
+        const rec = this.tabsById.get(id);
+        if (rec) rec.grouped = true;
+      }
 
-      await Promise.all([
-        this.keepGroupFirst(windowId, groupId),
-        this.syncGroupAppearance(groupId, true),
-      ]);
-      await this.collapseGroupUnlessActive(groupId);
+      // Atomic title + color + collapsed:true FIRST (eliminates 4-hop expanded flash on brand-new groups!)
+      await this.syncAndCollapseGroupLocked(windowId, groupId, true);
+      await this.keepGroupFirstLocked(windowId, groupId);
       this.schedulePersistSessionState();
     } catch {
       // Non-fatal
+    } finally {
+      for (const resolve of waiters) resolve();
+      // If more tabs queued while we ran, flush them right away inside a follow-up op
+      const more = this.pendingGroupTabsByWindow.get(windowId);
+      if (more && more.size > 0) {
+        void this.runGroupOp(windowId, async () => {
+          await this.flushPendingGroupBatchLocked(windowId);
+        });
+      }
     }
   }
 
@@ -1565,6 +1963,7 @@ export class DebuggerHub {
 
       try {
         if (groupIdToCollapse !== undefined) {
+          this.suppressExpandUntilByGroup.delete(groupIdToCollapse);
           await chrome.tabGroups.update(groupIdToCollapse, { collapsed: false }).catch(() => {});
         }
         await chrome.tabs.update(tabId, { active: true });
@@ -1583,16 +1982,14 @@ export class DebuggerHub {
           await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
         }
         if (groupIdToCollapse !== undefined) {
+          this.markProgrammaticGroupChange(groupIdToCollapse, 1200);
           await chrome.tabGroups.update(groupIdToCollapse, { collapsed: true }).catch(() => {});
         }
       }
     };
 
-    // Fast path: if compositor is already known suspended AND allowFocus=true, skip 5.5s futile wait!
-    if (allowFocus && this.compositorStates.get(tabId) === "suspended") {
-      return fastFocusSwitch();
-    }
-
+    // Always attempt silent capture FIRST (even if click probe saw suspended input,
+    // Page.captureScreenshot often still succeeds without expanding the Pond group or touching focus!).
     const direct = await Promise.race<string | null>([
       take()
         .then((r) => r.data)
@@ -1604,12 +2001,7 @@ export class DebuggerHub {
       return { base64: direct, mimeType };
     }
 
-    if (allowFocus) {
-      this.markCompositorSuspended(tabId);
-      return fastFocusSwitch();
-    }
-
-    // Silent repaint nudge for background tab without stealing focus
+    // Silent repaint nudge for background tab without stealing focus or expanding tab group
     await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(
       () => {},
     );
@@ -1628,6 +2020,11 @@ export class DebuggerHub {
     if (silentRetry) {
       this.markCompositorActive(tabId);
       return { base64: silentRetry, mimeType };
+    }
+
+    if (allowFocus) {
+      this.markCompositorSuspended(tabId);
+      return fastFocusSwitch();
     }
 
     this.markCompositorSuspended(tabId);

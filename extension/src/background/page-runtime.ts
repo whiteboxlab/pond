@@ -1,6 +1,6 @@
 import type { SnapshotElementInfo, SnapshotOptions, SnapshotResult } from "./snapshot";
 
-export const POND_RT_VERSION = 2;
+export const POND_RT_VERSION = 3;
 
 export interface ResolvedTargetBox {
   found: boolean;
@@ -37,6 +37,7 @@ export interface VerifyFillResult {
 export interface ClickProbeResult {
   delivered: boolean;
   defaultPrevented: boolean;
+  interceptedBlankHref?: string;
 }
 
 export interface FallbackClickResult {
@@ -1379,6 +1380,7 @@ export function installPondPageRuntime(version: number): boolean {
   let activeClickProbe: {
     delivered: boolean;
     defaultPrevented: boolean;
+    interceptedBlankHref: string;
     cleanup: () => void;
   } | null = null;
 
@@ -1390,24 +1392,39 @@ export function installPondPageRuntime(version: number): boolean {
     const el = getHandle(handleId);
     if (!el) return false;
     const ownerDoc = el.ownerDocument || document;
-    const anchor = el.closest("a[href]");
+    const ownerWin = ownerDoc.defaultView || window;
+    const anchor = el.closest("a[href]") as HTMLAnchorElement | null;
+    const blankHref = getBlankHref(el);
 
-    const state = { delivered: false, defaultPrevented: false };
+    const state = { delivered: false, defaultPrevented: false, interceptedBlankHref: "" };
     const onPointerOrMouse = () => {
       state.delivered = true;
     };
     const onClickCapture = () => {
       state.delivered = true;
     };
-    const onClickBubble = (ev: Event) => {
-      if (ev.defaultPrevented) state.defaultPrevented = true;
+    const onWinClickBubble = (ev: Event) => {
+      if (ev.defaultPrevented) {
+        state.defaultPrevented = true;
+        return;
+      }
+      if (
+        blankHref &&
+        anchor &&
+        ev.target &&
+        (ev.target === anchor || anchor.contains(ev.target as Node))
+      ) {
+        // Suppress Chromium's focus-stealing NEW_FOREGROUND_TAB default navigation;
+        // Pond opens the URL silently via chrome.tabs.create({ active: false }) inside the collapsed group.
+        ev.preventDefault();
+        state.interceptedBlankHref = blankHref;
+      }
     };
 
     ownerDoc.addEventListener("pointerdown", onPointerOrMouse, true);
     ownerDoc.addEventListener("mousedown", onPointerOrMouse, true);
     ownerDoc.addEventListener("click", onClickCapture, true);
-    ownerDoc.addEventListener("click", onClickBubble, false);
-    if (anchor) anchor.addEventListener("click", onClickBubble, false);
+    ownerWin.addEventListener("click", onWinClickBubble, false);
 
     activeClickProbe = {
       get delivered() {
@@ -1416,12 +1433,14 @@ export function installPondPageRuntime(version: number): boolean {
       get defaultPrevented() {
         return state.defaultPrevented;
       },
+      get interceptedBlankHref() {
+        return state.interceptedBlankHref;
+      },
       cleanup: () => {
         ownerDoc.removeEventListener("pointerdown", onPointerOrMouse, true);
         ownerDoc.removeEventListener("mousedown", onPointerOrMouse, true);
         ownerDoc.removeEventListener("click", onClickCapture, true);
-        ownerDoc.removeEventListener("click", onClickBubble, false);
-        if (anchor) anchor.removeEventListener("click", onClickBubble, false);
+        ownerWin.removeEventListener("click", onWinClickBubble, false);
       },
     };
     return true;
@@ -1429,9 +1448,12 @@ export function installPondPageRuntime(version: number): boolean {
 
   const readClickProbe = (): ClickProbeResult => {
     if (!activeClickProbe) return { delivered: false, defaultPrevented: false };
-    const res = {
+    const res: ClickProbeResult = {
       delivered: activeClickProbe.delivered,
       defaultPrevented: activeClickProbe.defaultPrevented,
+      ...(activeClickProbe.interceptedBlankHref
+        ? { interceptedBlankHref: activeClickProbe.interceptedBlankHref }
+        : {}),
     };
     activeClickProbe.cleanup();
     activeClickProbe = null;
@@ -1444,30 +1466,50 @@ export function installPondPageRuntime(version: number): boolean {
       return { clicked: false, defaultPrevented: false };
     }
     const htmlEl = el as HTMLElement;
+    const ownerDoc = el.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
     const anchor = el.closest("a[href]") as HTMLAnchorElement | null;
     const blankHref = getBlankHref(el);
     let prevented = false;
-    const onAnchorClick = (e: Event) => {
-      if (e.defaultPrevented) prevented = true;
-    };
-    if (anchor) anchor.addEventListener("click", onAnchorClick, { once: true });
-    if (typeof htmlEl.focus === "function") {
-      try {
-        htmlEl.focus({ preventScroll: true });
-      } catch {
-        htmlEl.focus();
+    let interceptedHref = "";
+    const onWinClickBubble = (ev: Event) => {
+      if (ev.defaultPrevented) {
+        prevented = true;
+        return;
       }
-    }
-    if (typeof htmlEl.click === "function") {
-      htmlEl.click();
-    } else {
-      const win = el.ownerDocument?.defaultView || window;
-      el.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, composed: true }));
+      if (
+        blankHref &&
+        anchor &&
+        ev.target &&
+        (ev.target === anchor || anchor.contains(ev.target as Node))
+      ) {
+        ev.preventDefault();
+        interceptedHref = blankHref;
+      }
+    };
+    ownerWin.addEventListener("click", onWinClickBubble, false);
+    try {
+      if (typeof htmlEl.focus === "function") {
+        try {
+          htmlEl.focus({ preventScroll: true });
+        } catch {
+          htmlEl.focus();
+        }
+      }
+      if (typeof htmlEl.click === "function") {
+        htmlEl.click();
+      } else {
+        el.dispatchEvent(
+          new ownerWin.MouseEvent("click", { bubbles: true, cancelable: true, composed: true }),
+        );
+      }
+    } finally {
+      ownerWin.removeEventListener("click", onWinClickBubble, false);
     }
     return {
       clicked: true,
       defaultPrevented: prevented,
-      ...(blankHref && !prevented ? { blankHref } : {}),
+      ...(interceptedHref && !prevented ? { blankHref: interceptedHref } : blankHref && !prevented ? { blankHref } : {}),
     };
   };
 

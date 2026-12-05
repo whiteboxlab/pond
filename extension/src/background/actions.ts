@@ -312,11 +312,16 @@ export async function dispatchAction(
   switch (method) {
     case "tabs_list": {
       const session = typeof params.session === "string" ? params.session : undefined;
-      const [pondGroupCount, tabs] = await Promise.all([
-        hub.countPondGroups(),
+      const [telemetry, tabs] = await Promise.all([
+        hub.getTabGroupTelemetry(),
         hub.listManagedTabs(session),
       ]);
-      return { tabs, pondGroupCount };
+      return {
+        tabs,
+        pondGroupCount: telemetry.pondGroupCount,
+        groups: telemetry.groups,
+        windows: telemetry.windows,
+      };
     }
     case "tabs_open": {
       const session =
@@ -396,6 +401,7 @@ export async function dispatchAction(
       const session =
         typeof params.session === "string" && params.session ? params.session : "default";
       const count = await hub.closeSessionGroup(session);
+      await hub.recountGroupsNow();
       return { closedCount: count };
     }
     case "navigate": {
@@ -585,6 +591,7 @@ export async function dispatchAction(
 
       let defaultPrevented = false;
       let fallbackBlankHref: string | null = null;
+      let interceptedBlankHref: string | null = null;
 
       if (compState === "suspended") {
         // Compositor is known suspended (collapsed background tab) -> instant direct DOM click!
@@ -592,6 +599,7 @@ export async function dispatchAction(
           const fb = await hub.evalRuntime(tabId, "fallbackClick", [box.handleId], true);
           defaultPrevented = Boolean(fb?.defaultPrevented);
           fallbackBlankHref = fb?.blankHref || null;
+          if (fallbackBlankHref) interceptedBlankHref = fallbackBlankHref;
         } catch (err) {
           const m = (err instanceof Error ? err.message : String(err)).toLowerCase();
           if (
@@ -636,6 +644,9 @@ export async function dispatchAction(
           const probe = await hub.evalRuntime(tabId, "readClickProbe", []);
           delivered = Boolean(probe?.delivered);
           defaultPrevented = Boolean(probe?.defaultPrevented);
+          if (probe?.interceptedBlankHref) {
+            interceptedBlankHref = probe.interceptedBlankHref;
+          }
         } catch {
           // Context destroyed by immediate navigation proves the click succeeded!
           delivered = true;
@@ -649,6 +660,7 @@ export async function dispatchAction(
             const fb = await hub.evalRuntime(tabId, "fallbackClick", [box.handleId], true);
             defaultPrevented = Boolean(fb?.defaultPrevented);
             fallbackBlankHref = fb?.blankHref || null;
+            if (fallbackBlankHref) interceptedBlankHref = fallbackBlankHref;
           } catch (err) {
             const m = (err instanceof Error ? err.message : String(err)).toLowerCase();
             if (
@@ -663,7 +675,7 @@ export async function dispatchAction(
       }
 
       let openedTabs = await hub.drainOpenedChildren(tabId);
-      if (likelyPopup && openedTabs.length === 0 && !defaultPrevented) {
+      if (likelyPopup && openedTabs.length === 0 && !defaultPrevented && !interceptedBlankHref) {
         await hub.waitForChildTab(tabId, box.blankHref ? 130 : 25);
         if (tabInfoBefore?.windowId !== undefined && beforeTabIds) {
           const afterTabs = await chrome.tabs
@@ -683,32 +695,31 @@ export async function dispatchAction(
         openedTabs = await hub.drainOpenedChildren(tabId);
       }
 
-      const effectiveBlankHref = !defaultPrevented ? fallbackBlankHref || box.blankHref || null : null;
+      const effectiveBlankHref = !defaultPrevented
+        ? interceptedBlankHref || fallbackBlankHref || box.blankHref || null
+        : null;
       if (openedTabs.length === 0 && effectiveBlankHref && isUrlAllowed(effectiveBlankHref)) {
-        const created = await chrome.tabs.create({
-          url: effectiveBlankHref,
-          active: false,
-          openerTabId: tabId,
-          windowId: tabInfoBefore?.windowId,
-        });
-        if (created.id !== undefined) {
-          hub.registerOpenedChild(
-            tabId,
-            created.id,
-            created.windowId ?? tabInfoBefore?.windowId,
-            hub.getSessionForTab(tabId),
-          );
-          openedTabs = await hub.drainOpenedChildren(tabId);
-        }
+        await hub.createChildTabSilently(
+          tabId,
+          effectiveBlankHref,
+          hub.getSessionForTab(tabId),
+          tabInfoBefore?.windowId,
+        );
+        openedTabs = await hub.drainOpenedChildren(tabId);
       }
 
       if (
         openedTabs.length > 0 &&
         prevActiveTabId !== undefined &&
-        prevActiveTabId !== tabId
+        prevActiveTabId !== tabId &&
+        tabInfoBefore?.windowId !== undefined
       ) {
-        await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
-        if (tabInfoBefore?.windowId !== undefined) {
+        // Only touch active tab if a native popup actually stole it (avoid redundant tabs.update!)
+        const [nowActive] = await chrome.tabs
+          .query({ active: true, windowId: tabInfoBefore.windowId })
+          .catch(() => []);
+        if (nowActive?.id !== prevActiveTabId) {
+          await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
           await hub.collapseWindowGroupsUnlessActive(tabInfoBefore.windowId);
         }
       }
@@ -1188,6 +1199,7 @@ export async function dispatchAction(
       };
 
       await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      await hub.recountGroupsNow();
       const okCount = results.filter((r) => r?.ok).length;
       return { count: urls.length, okCount, concurrency, items: results };
     }
