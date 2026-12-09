@@ -38,6 +38,8 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked
           cargo build --release --locked
           python ../scripts/verify-pe-static.py target/release/pond.exe
@@ -46,6 +48,8 @@ jobs:
         working-directory: extension
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm install --frozen-lockfile
           pnpm run typecheck
           pnpm test

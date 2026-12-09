@@ -65,6 +65,8 @@ const SAMPLE_CREDS: PairingCredentials = {
   sharedSecret: "a1".repeat(32),
 };
 
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+
 async function flushMicrotasks(rounds = 6): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
     await Promise.resolve();
@@ -74,7 +76,9 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
 async function waitForCondition(check: () => boolean, maxTicks = 50): Promise<void> {
   for (let i = 0; i < maxTicks; i += 1) {
     if (check()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => {
+      realSetTimeout(resolve, 1);
+    });
   }
 }
 
