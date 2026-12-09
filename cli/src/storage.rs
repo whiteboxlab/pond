@@ -1,12 +1,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 
 pub const MAX_CORRUPT_ARCHIVES: usize = 3;
+
+static ATOMIC_REPLACE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn random_suffix_hex(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
@@ -143,7 +146,14 @@ pub fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         return Err(err);
     }
 
-    if let Err(err) = replace_file_atomic_os(&tmp_path, path) {
+    let replace_res = {
+        let _guard = ATOMIC_REPLACE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        replace_file_atomic_os(&tmp_path, path)
+    };
+    if let Err(err) = replace_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
