@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
-use crate::config::PondPaths;
+use crate::config::{write_file_atomic, PondPaths};
 
 pub const RELAY_TASK_NAME: &str = "PondRelay";
 
@@ -136,7 +136,7 @@ pub fn upsert_json_mcp(
     servers.insert("pond".to_string(), entry);
 
     let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{formatted}\n")).map_err(|e| e.to_string())?;
+    write_file_atomic(path, &format!("{formatted}\n")).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -157,7 +157,7 @@ pub fn remove_json_mcp(path: &Path) -> Result<bool, String> {
         .is_some();
     if removed {
         let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-        fs::write(path, format!("{formatted}\n")).map_err(|e| e.to_string())?;
+        write_file_atomic(path, &format!("{formatted}\n")).map_err(|e| e.to_string())?;
     }
     Ok(removed)
 }
@@ -201,7 +201,7 @@ pub fn upsert_codex_toml(
     }
     mcp_servers["pond"] = Item::Table(pond_tbl);
 
-    fs::write(path, doc.to_string()).map_err(|e| e.to_string())?;
+    write_file_atomic(path, &doc.to_string()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -219,7 +219,7 @@ pub fn remove_codex_toml(path: &Path) -> Result<bool, String> {
         .and_then(|tbl| tbl.remove("pond"))
         .is_some();
     if removed {
-        fs::write(path, doc.to_string()).map_err(|e| e.to_string())?;
+        write_file_atomic(path, &doc.to_string()).map_err(|e| e.to_string())?;
     }
     Ok(removed)
 }

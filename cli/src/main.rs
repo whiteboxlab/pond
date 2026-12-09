@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use client::RelayClient;
-use config::{load_or_create_relay_token, resolve_relay_port, PairedStore, PondPaths};
+use config::{
+    load_or_create_relay_token, resolve_relay_port, PairedStore, PondPaths, StoreHealth,
+};
 use installer::{
     inspect_agent_mcp_entry, install_for_targets, install_windows_relay_task,
     is_windows_relay_task_installed, start_windows_relay_task, uninstall_for_targets,
@@ -937,9 +939,26 @@ async fn run_doctor(paths: &PondPaths, port: u16, json_out: bool) -> Result<i32,
     let exe = std::env::current_exe().ok();
     let dir_ok = paths.ensure_dir().is_ok();
     let token_ok = load_or_create_relay_token(paths).is_ok();
-    let paired_count = PairedStore::load(&paths.paired_browsers_path)
-        .map(|s| s.browsers.len())
-        .unwrap_or(0);
+    let store_health = PairedStore::inspect(&paths.paired_browsers_path);
+    let (paired_count, store_status, store_backup_ready, store_error) = match &store_health {
+        StoreHealth::Empty => (0, "empty", false, None),
+        StoreHealth::Healthy {
+            paired_count,
+            backup_present,
+        } => (*paired_count, "healthy", *backup_present, None),
+        StoreHealth::RecoverableFromBackup {
+            paired_count,
+            primary_error,
+        } => (
+            *paired_count,
+            "recoverable_from_backup",
+            true,
+            Some(primary_error.clone()),
+        ),
+        StoreHealth::Corrupted { primary_error } => {
+            (0, "corrupted", false, Some(primary_error.clone()))
+        }
+    };
     let port_listening = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(300),
@@ -977,6 +996,9 @@ async fn run_doctor(paths: &PondPaths, port: u16, json_out: bool) -> Result<i32,
         "pond_home": paths.home_dir.to_string_lossy(),
         "pond_home_writable": dir_ok,
         "relay_token_ready": token_ok,
+        "paired_store_status": store_status,
+        "paired_store_backup_ready": store_backup_ready,
+        "paired_store_error": store_error,
         "port": port,
         "port_listening": port_listening,
         "relay_healthy": live.is_some(),
@@ -992,6 +1014,19 @@ async fn run_doctor(paths: &PondPaths, port: u16, json_out: bool) -> Result<i32,
         println!("Pond Doctor v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
         println!("  Home dir      : {} [{}]", paths.home_dir.display(), if dir_ok { "OK" } else { "ERR" });
         println!("  Relay token   : {}", if token_ok { "OK" } else { "ERR" });
+        match &store_health {
+            StoreHealth::Empty => println!("  Paired store  : EMPTY (not paired yet)"),
+            StoreHealth::Healthy { backup_present, .. } => println!(
+                "  Paired store  : OK (backup: {})",
+                if *backup_present { "READY" } else { "WILL SEED ON START" }
+            ),
+            StoreHealth::RecoverableFromBackup { primary_error, .. } => println!(
+                "  Paired store  : RECOVERABLE FROM BACKUP (primary damaged: {primary_error})"
+            ),
+            StoreHealth::Corrupted { primary_error } => println!(
+                "  Paired store  : CORRUPTED ({primary_error}) — run `pond pair` to re-pair"
+            ),
+        }
         println!(
             "  Local relay   : 127.0.0.1:{port} [{}]",
             if live.is_some() {
@@ -1025,7 +1060,8 @@ async fn run_doctor(paths: &PondPaths, port: u16, json_out: bool) -> Result<i32,
         }
     }
 
-    Ok(if dir_ok && token_ok && live.is_some() && connected_count > 0 {
+    let store_ok = !matches!(store_health, StoreHealth::Corrupted { .. });
+    Ok(if dir_ok && token_ok && store_ok && live.is_some() && connected_count > 0 {
         0
     } else {
         1

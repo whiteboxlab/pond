@@ -17,12 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::config::{
-    constant_time_eq, load_or_create_relay_token, now_rfc3339_utc, now_unix_millis, random_hex,
-    verify_hmac_hex, PairedBrowser, PairedStore, PondPaths, PublicPairedBrowser,
+    backup_path_for, cleanup_stale_temp_files, constant_time_eq, load_or_create_relay_token,
+    now_rfc3339_utc, now_unix_millis, quarantine_corrupt_file, random_hex, verify_hmac_hex,
+    ConfigError, PairedBrowser, PairedStore, PondPaths, PublicPairedBrowser, StoreLoadOutcome,
 };
 use crate::protocol::{
     generate_pairing_code, normalize_pairing_code, ActivityEntry, CommandRequest, CommandResponse,
@@ -73,6 +74,7 @@ struct ConnectedBrowser {
     info: ConnectedBrowserInfo,
     last_active_ms: AtomicU64,
     tx: mpsc::UnboundedSender<RelayToExt>,
+    disconnect_tx: Option<oneshot::Sender<()>>,
 }
 
 struct PendingCommand {
@@ -89,6 +91,8 @@ struct RelayInnerState {
     cmd_seq: AtomicU64,
     port: RwLock<u16>,
     pending_pair: RwLock<Option<PendingPair>>,
+    paired_store_lock: Mutex<()>,
+    live_last_seen: RwLock<HashMap<String, String>>,
     browsers: RwLock<HashMap<String, ConnectedBrowser>>,
     pending_cmds: RwLock<HashMap<String, PendingCommand>>,
     activity_log: RwLock<VecDeque<ActivityEntry>>,
@@ -215,9 +219,25 @@ async fn handle_pair_start(State(state): State<SharedRelay>) -> Json<PairStartRe
 async fn handle_pair_list(
     State(state): State<SharedRelay>,
 ) -> Result<Json<PairListResponse>, (StatusCode, String)> {
-    let store = PairedStore::load(&state.paths.paired_browsers_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let browsers = store.browsers.values().map(PublicPairedBrowser::from).collect();
+    let store = {
+        let _guard = state.paired_store_lock.lock().await;
+        PairedStore::load(&state.paths.paired_browsers_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let live_seen = state.live_last_seen.read().await;
+    let browsers = store
+        .browsers
+        .values()
+        .map(|rec| {
+            let mut item = PublicPairedBrowser::from(rec);
+            if let Some(live_ts) = live_seen.get(&rec.browser_id) {
+                if live_ts > &item.last_seen_at {
+                    item.last_seen_at = live_ts.clone();
+                }
+            }
+            item
+        })
+        .collect();
     Ok(Json(PairListResponse { browsers }))
 }
 
@@ -225,16 +245,24 @@ async fn handle_pair_revoke(
     State(state): State<SharedRelay>,
     Json(req): Json<PairRevokeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut store = PairedStore::load(&state.paths.paired_browsers_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let removed = store.revoke(&req.browser_id);
-    if removed {
-        store
-            .save(&state.paths.paired_browsers_path)
+    let removed = {
+        let _guard = state.paired_store_lock.lock().await;
+        let mut store = PairedStore::load(&state.paths.paired_browsers_path)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let removed = store.revoke(&req.browser_id);
+        if removed {
+            store
+                .save(&state.paths.paired_browsers_path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        removed
+    };
+    state.live_last_seen.write().await.remove(&req.browser_id);
+    if let Some(mut existing) = state.browsers.write().await.remove(&req.browser_id) {
+        if let Some(kick) = existing.disconnect_tx.take() {
+            let _ = kick.send(());
+        }
     }
-    let mut browsers = state.browsers.write().await;
-    browsers.remove(&req.browser_id);
     Ok(Json(serde_json::json!({ "revoked": removed })))
 }
 
@@ -380,9 +408,10 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
         nonce: nonce.clone(),
     });
 
+    let (disconnect_tx, mut disconnect_rx) = oneshot::channel::<()>();
     let authed_browser_id = match tokio::time::timeout(
         Duration::from_secs(15),
-        authenticate_first_frame(&state, &conn_id, &nonce, &out_tx, &mut ws_rx),
+        authenticate_first_frame(&state, &conn_id, &nonce, &out_tx, disconnect_tx, &mut ws_rx),
     )
     .await
     {
@@ -401,6 +430,9 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
 
     loop {
         tokio::select! {
+            _ = &mut disconnect_rx => {
+                break;
+            }
             _ = ping_interval.tick() => {
                 if last_rx.elapsed() > Duration::from_secs(WS_LIVENESS_TIMEOUT_SECS) {
                     break;
@@ -458,6 +490,7 @@ async fn authenticate_first_frame(
     conn_id: &str,
     nonce: &str,
     out_tx: &mpsc::UnboundedSender<RelayToExt>,
+    disconnect_tx: oneshot::Sender<()>,
     ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> Option<String> {
     let Some(Ok(Message::Text(txt))) = ws_rx.next().await else {
@@ -504,17 +537,47 @@ async fn authenticate_first_frame(
             let shared_secret = random_hex(32);
             let now_str = now_rfc3339_utc();
             let now_ms = state.elapsed_ms();
-            let mut store = PairedStore::load(&state.paths.paired_browsers_path).unwrap_or_default();
-            store.upsert(PairedBrowser {
-                browser_id: browser_id.clone(),
-                browser_name: browser_name.clone(),
-                shared_secret: shared_secret.clone(),
-                paired_at: now_str.clone(),
-                last_seen_at: now_str.clone(),
-                extension_version: extension_version.clone(),
-            });
-            let _ = store.save(&state.paths.paired_browsers_path);
 
+            {
+                let _guard = state.paired_store_lock.lock().await;
+                let mut store = match PairedStore::load_with_recovery(&state.paths.paired_browsers_path) {
+                    Ok((loaded, _)) => loaded,
+                    Err(ConfigError::Corrupted { reason, .. }) => {
+                        eprintln!(
+                            "Pond relay: quarantining corrupted paired store before re-pairing ({reason})"
+                        );
+                        let _ = quarantine_corrupt_file(&state.paths.paired_browsers_path);
+                        let _ = quarantine_corrupt_file(&backup_path_for(&state.paths.paired_browsers_path));
+                        PairedStore::default()
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(RelayToExt::PairErr {
+                            reason: format!("Failed to read local paired store: {err}"),
+                        });
+                        return None;
+                    }
+                };
+                store.upsert(PairedBrowser {
+                    browser_id: browser_id.clone(),
+                    browser_name: browser_name.clone(),
+                    shared_secret: shared_secret.clone(),
+                    paired_at: now_str.clone(),
+                    last_seen_at: now_str.clone(),
+                    extension_version: extension_version.clone(),
+                });
+                if let Err(err) = store.save(&state.paths.paired_browsers_path) {
+                    let _ = out_tx.send(RelayToExt::PairErr {
+                        reason: format!("Failed to persist paired credentials: {err}"),
+                    });
+                    return None;
+                }
+            }
+
+            state
+                .live_last_seen
+                .write()
+                .await
+                .insert(browser_id.clone(), now_str.clone());
             let _ = out_tx.send(RelayToExt::PairOk {
                 browser_id: browser_id.clone(),
                 shared_secret,
@@ -531,6 +594,7 @@ async fn authenticate_first_frame(
                     },
                     last_active_ms: AtomicU64::new(now_ms),
                     tx: out_tx.clone(),
+                    disconnect_tx: Some(disconnect_tx),
                 },
             );
             Some(browser_id)
@@ -541,29 +605,72 @@ async fn authenticate_first_frame(
             browser_name,
             extension_version,
         } => {
-            let mut store = PairedStore::load(&state.paths.paired_browsers_path).ok()?;
-            let record = match store.browsers.get_mut(&browser_id) {
-                Some(rec) => rec,
-                None => {
+            let now_str = now_rfc3339_utc();
+            let now_ms = state.elapsed_ms();
+
+            {
+                let _guard = state.paired_store_lock.lock().await;
+                let mut store = match PairedStore::load_with_recovery(&state.paths.paired_browsers_path) {
+                    Ok((loaded, StoreLoadOutcome::RecoveredFromBackup { reason, .. })) => {
+                        eprintln!(
+                            "Pond relay: automatically recovered paired_browsers.json from backup ({reason})"
+                        );
+                        loaded
+                    }
+                    Ok((loaded, StoreLoadOutcome::Clean)) => loaded,
+                    Err(ConfigError::Corrupted { reason, .. }) => {
+                        // Never emit "not paired" on storage corruption so the extension
+                        // preserves its local credentials until the store is repaired.
+                        let _ = out_tx.send(RelayToExt::AuthErr {
+                            reason: format!(
+                                "Local paired browser store is corrupted ({reason}). Run `pond doctor` or `pond pair` to repair."
+                            ),
+                        });
+                        return None;
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(RelayToExt::AuthErr {
+                            reason: format!("Temporary error loading paired browser store: {err}"),
+                        });
+                        return None;
+                    }
+                };
+                let record = match store.browsers.get_mut(&browser_id) {
+                    Some(rec) => rec,
+                    None => {
+                        let _ = out_tx.send(RelayToExt::AuthErr {
+                            reason: "Browser is not paired".to_string(),
+                        });
+                        return None;
+                    }
+                };
+                if !verify_hmac_hex(&record.shared_secret, nonce, &hmac) {
                     let _ = out_tx.send(RelayToExt::AuthErr {
-                        reason: "Browser is not paired".to_string(),
+                        reason: "HMAC signature mismatch".to_string(),
                     });
                     return None;
                 }
-            };
-            if !verify_hmac_hex(&record.shared_secret, nonce, &hmac) {
-                let _ = out_tx.send(RelayToExt::AuthErr {
-                    reason: "HMAC signature mismatch".to_string(),
-                });
-                return None;
+                // Avoid rewriting paired_browsers.json on routine reconnects/wakes/reboots.
+                // Only persist when identity metadata (browser name or extension version) actually changed.
+                let metadata_changed = record.browser_name != browser_name
+                    || record.extension_version != extension_version;
+                if metadata_changed {
+                    record.last_seen_at = now_str.clone();
+                    record.browser_name = browser_name.clone();
+                    record.extension_version = extension_version.clone();
+                    if let Err(err) = store.save(&state.paths.paired_browsers_path) {
+                        eprintln!(
+                            "Pond relay warning: failed to update paired browser metadata on disk: {err}"
+                        );
+                    }
+                }
             }
-            let now_str = now_rfc3339_utc();
-            let now_ms = state.elapsed_ms();
-            record.last_seen_at = now_str.clone();
-            record.browser_name = browser_name.clone();
-            record.extension_version = extension_version.clone();
-            let _ = store.save(&state.paths.paired_browsers_path);
 
+            state
+                .live_last_seen
+                .write()
+                .await
+                .insert(browser_id.clone(), now_str.clone());
             let _ = out_tx.send(RelayToExt::AuthOk {
                 browser_id: browser_id.clone(),
             });
@@ -579,6 +686,7 @@ async fn authenticate_first_frame(
                     },
                     last_active_ms: AtomicU64::new(now_ms),
                     tx: out_tx.clone(),
+                    disconnect_tx: Some(disconnect_tx),
                 },
             );
             Some(browser_id)
@@ -592,6 +700,17 @@ pub async fn start_relay_server(
     port: u16,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>), String> {
     let relay_token = load_or_create_relay_token(&paths).map_err(|e| e.to_string())?;
+    cleanup_stale_temp_files(&paths.home_dir);
+    match PairedStore::load_with_recovery(&paths.paired_browsers_path) {
+        Ok((_, StoreLoadOutcome::RecoveredFromBackup { reason, .. })) => {
+            eprintln!("Pond relay startup: recovered paired_browsers.json from backup ({reason})");
+        }
+        Ok((_, StoreLoadOutcome::Clean)) => {}
+        Err(err) => {
+            eprintln!("Pond relay startup warning: {err}");
+        }
+    }
+
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("Failed to bind 127.0.0.1:{port}: {e}"))?;
@@ -606,6 +725,8 @@ pub async fn start_relay_server(
         cmd_seq: AtomicU64::new(0),
         port: RwLock::new(addr.port()),
         pending_pair: RwLock::new(None),
+        paired_store_lock: Mutex::new(()),
+        live_last_seen: RwLock::new(HashMap::new()),
         browsers: RwLock::new(HashMap::new()),
         pending_cmds: RwLock::new(HashMap::new()),
         activity_log: RwLock::new(VecDeque::with_capacity(ACTIVITY_CAP)),
@@ -627,12 +748,64 @@ pub async fn start_relay_server(
     Ok((addr, shutdown_tx, handle))
 }
 
+async fn wait_for_termination_signal() {
+    #[cfg(windows)]
+    {
+        let mut close_sig = tokio::signal::windows::ctrl_close().ok();
+        let mut logoff_sig = tokio::signal::windows::ctrl_logoff().ok();
+        let mut shutdown_sig = tokio::signal::windows::ctrl_shutdown().ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = close_sig {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = logoff_sig {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = shutdown_sig {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = term {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 pub async fn run_serve(paths: PondPaths, port: u16) -> Result<(), String> {
     let (addr, shutdown_tx, handle) = start_relay_server(paths, port).await?;
     eprintln!("Pond relay listening on http://{addr}");
     tokio::select! {
         _ = handle => {}
-        _ = tokio::signal::ctrl_c() => {
+        _ = wait_for_termination_signal() => {
             let _ = shutdown_tx.send(());
         }
     }
@@ -987,6 +1160,296 @@ mod tests {
         );
 
         let _ = dropper.await;
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    async fn pair_test_browser(
+        addr: SocketAddr,
+        token: &str,
+        http: &reqwest::Client,
+        name: &str,
+        version: &str,
+    ) -> (
+        String,
+        String,
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ) {
+        let pair_resp: PairStartResponse = http
+            .post(format!("http://{addr}/api/pair/start"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let _ = rx.next().await.unwrap().unwrap();
+        tx.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ExtToRelay::PairRequest {
+                code: pair_resp.code,
+                browser_name: name.to_string(),
+                extension_version: version.to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let pair_ok_txt = rx.next().await.unwrap().unwrap().into_text().unwrap();
+        let (browser_id, secret) = match serde_json::from_str::<RelayToExt>(&pair_ok_txt).unwrap() {
+            RelayToExt::PairOk {
+                browser_id,
+                shared_secret,
+            } => (browser_id, shared_secret),
+            other => panic!("expected PairOk, got {other:?}"),
+        };
+        (browser_id, secret, tx, rx)
+    }
+
+    async fn auth_test_browser(
+        addr: SocketAddr,
+        browser_id: &str,
+        secret: &str,
+        name: &str,
+        version: &str,
+    ) -> (
+        RelayToExt,
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ) {
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let chal = rx.next().await.unwrap().unwrap().into_text().unwrap();
+        let nonce = match serde_json::from_str::<RelayToExt>(&chal).unwrap() {
+            RelayToExt::Challenge { nonce } => nonce,
+            other => panic!("expected Challenge, got {other:?}"),
+        };
+        let sig = compute_hmac_hex(secret, &nonce).unwrap();
+        tx.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ExtToRelay::Auth {
+                browser_id: browser_id.to_string(),
+                hmac: sig,
+                browser_name: name.to_string(),
+                extension_version: version.to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let reply_txt = rx.next().await.unwrap().unwrap().into_text().unwrap();
+        let reply = serde_json::from_str::<RelayToExt>(&reply_txt).unwrap();
+        (reply, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn routine_auth_reconnect_does_not_rewrite_paired_store_until_metadata_changes() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (browser_id, secret, tx1, rx1) =
+            pair_test_browser(addr, &token, &http, "Google Chrome", "0.2.2").await;
+        drop(tx1);
+        drop(rx1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let before_bytes = std::fs::read(&paths.paired_browsers_path).unwrap();
+        let before_mtime = std::fs::metadata(&paths.paired_browsers_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        // Wait so any inadvertent rewrite would produce a strictly newer timestamp / last_seen_at
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // Routine reconnect with unchanged browser_name & extension_version -> ZERO disk writes
+        let (reply, tx2, rx2) =
+            auth_test_browser(addr, &browser_id, &secret, "Google Chrome", "0.2.2").await;
+        assert!(matches!(reply, RelayToExt::AuthOk { .. }));
+        let after_bytes = std::fs::read(&paths.paired_browsers_path).unwrap();
+        let after_mtime = std::fs::metadata(&paths.paired_browsers_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(after_bytes, before_bytes);
+        assert_eq!(after_mtime, before_mtime);
+
+        // /api/pair/list should still reflect live in-memory last_seen_at without touching disk
+        let list_resp: PairListResponse = http
+            .get(format!("http://{addr}/api/pair/list"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.browsers.len(), 1);
+        assert_eq!(list_resp.browsers[0].extension_version, "0.2.2");
+        drop(tx2);
+        drop(rx2);
+
+        // Upgrade extension_version -> SHOULD persist updated metadata to disk
+        let (reply3, tx3, rx3) =
+            auth_test_browser(addr, &browser_id, &secret, "Google Chrome", "0.2.3").await;
+        assert!(matches!(reply3, RelayToExt::AuthOk { .. }));
+        let updated_store = PairedStore::load(&paths.paired_browsers_path).unwrap();
+        assert_eq!(
+            updated_store.browsers.get(&browser_id).unwrap().extension_version,
+            "0.2.3"
+        );
+
+        drop(tx3);
+        drop(rx3);
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn relay_auto_recovers_from_347_byte_zeroed_store_across_restart() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Boot 1: pair normally
+        let (addr1, shutdown1, handle1) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let (browser_id, secret, tx1, rx1) =
+            pair_test_browser(addr1, &token, &http, "Google Chrome", "0.2.2").await;
+        drop(tx1);
+        drop(rx1);
+        let _ = shutdown1.send(());
+        let _ = handle1.await;
+
+        // Simulate abrupt Windows shutdown leaving 347 bytes of 0x00 in paired_browsers.json
+        std::fs::write(&paths.paired_browsers_path, vec![0u8; 347]).unwrap();
+
+        // Boot 2: relay should self-heal from .bak and accept the extension's existing secret
+        let (addr2, shutdown2, handle2) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let (reply, tx2, rx2) =
+            auth_test_browser(addr2, &browser_id, &secret, "Google Chrome", "0.2.2").await;
+        assert!(
+            matches!(reply, RelayToExt::AuthOk { .. }),
+            "expected automatic recovery + AuthOk, got {reply:?}"
+        );
+
+        drop(tx2);
+        drop(rx2);
+        let _ = shutdown2.send(());
+        let _ = handle2.await;
+    }
+
+    #[tokio::test]
+    async fn corrupted_store_without_backup_does_not_emit_not_paired_and_allows_repair_via_pair() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        std::fs::create_dir_all(&paths.home_dir).unwrap();
+        // Corrupted primary with NO backup
+        std::fs::write(&paths.paired_browsers_path, vec![0u8; 347]).unwrap();
+
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (reply, _tx, _rx) = auth_test_browser(
+            addr,
+            "br-existing",
+            &random_hex(32),
+            "Google Chrome",
+            "0.2.2",
+        )
+        .await;
+        match reply {
+            RelayToExt::AuthErr { reason } => {
+                let lower = reason.to_ascii_lowercase();
+                assert!(lower.contains("corrupt"), "expected corruption notice, got: {reason}");
+                assert!(
+                    !lower.contains("not paired"),
+                    "must NOT emit 'not paired' on disk corruption: {reason}"
+                );
+            }
+            other => panic!("expected AuthErr on corrupted store, got {other:?}"),
+        }
+
+        // Re-pairing explicitly quarantines the corrupt file and restores a healthy store + backup
+        let (new_id, _secret, tx2, rx2) =
+            pair_test_browser(addr, &token, &http, "Google Chrome", "0.2.2").await;
+        let healed = PairedStore::load(&paths.paired_browsers_path).unwrap();
+        assert!(healed.browsers.contains_key(&new_id));
+        assert!(backup_path_for(&paths.paired_browsers_path).is_file());
+
+        drop(tx2);
+        drop(rx2);
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn revoke_immediately_disconnects_online_browser_and_blocks_reauth() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (browser_id, secret, _tx, mut rx) =
+            pair_test_browser(addr, &token, &http, "Google Chrome", "0.2.2").await;
+
+        let revoke_resp: serde_json::Value = http
+            .post(format!("http://{addr}/api/pair/revoke"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&PairRevokeRequest {
+                browser_id: browser_id.clone(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(revoke_resp["revoked"], serde_json::json!(true));
+
+        // Existing WS should terminate promptly after revocation
+        let closed = tokio::time::timeout(Duration::from_secs(2), rx.next()).await;
+        assert!(
+            matches!(closed, Ok(None) | Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) | Ok(Some(Err(_)))),
+            "expected revoked WS to close immediately, got {closed:?}"
+        );
+
+        // Re-auth attempt should explicitly report "Browser is not paired"
+        let (reply, _tx2, _rx2) =
+            auth_test_browser(addr, &browser_id, &secret, "Google Chrome", "0.2.2").await;
+        match reply {
+            RelayToExt::AuthErr { reason } => {
+                assert!(reason.to_ascii_lowercase().contains("not paired"));
+            }
+            other => panic!("expected AuthErr(not paired), got {other:?}"),
+        }
+
         let _ = shutdown_tx.send(());
         let _ = handle.await;
     }

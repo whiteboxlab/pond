@@ -113,7 +113,21 @@ export async function saveSettings(next: PondSettings): Promise<void> {
 export async function loadCredentials(): Promise<PairingCredentials | null> {
   if (!hasChromeStorage()) return previewCreds ? { ...previewCreds } : null;
   const data = await chrome.storage.local.get(KEYS.CREDENTIALS);
-  return (data[KEYS.CREDENTIALS] as PairingCredentials | undefined) ?? null;
+  const raw = data[KEYS.CREDENTIALS] as Partial<PairingCredentials> | undefined;
+  if (
+    !raw ||
+    typeof raw.browserId !== "string" ||
+    !raw.browserId.trim() ||
+    typeof raw.sharedSecret !== "string" ||
+    !raw.sharedSecret.trim()
+  ) {
+    return null;
+  }
+  return {
+    browserId: raw.browserId,
+    browserName: typeof raw.browserName === "string" && raw.browserName ? raw.browserName : "Google Chrome",
+    sharedSecret: raw.sharedSecret,
+  };
 }
 
 export async function saveCredentials(creds: PairingCredentials | null): Promise<void> {
