@@ -2,6 +2,21 @@
 
 All notable changes to Pond are documented in this file.
 
+## [0.2.2] - 2026-12-10
+
+### Fixed
+- **Crash-safe persistence & automatic `.bak` self-healing (eliminates Windows shutdown zero-filled state files)**:
+  - Hardened `write_file_atomic` in `cli/src/config.rs` to flush every temporary file via `File::sync_all()` (`FlushFileBuffers` / `fsync`) before closing, replace targets with Win32 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` plus bounded sharing-violation retries, and **never** fall back to truncating live files in place.
+  - Added mirrored `.bak` backups and automatic self-healing for both `paired_browsers.json` and `relay.token`: zero-filled (all `0x00`), 0-byte truncated, half-written, or missing primary files automatically quarantine the damaged file (`.corrupt.*`, bounded to 3 archives) and restore from `.bak` on startup or auth without losing pairings.
+  - Upgraded `PairedStore.browsers` to deterministic `BTreeMap` ordering and upgraded MCP config edits in `cli/src/installer.rs` to use crash-safe atomic writes.
+  - Updated `pond doctor` to inspect primary + backup health and report `healthy` / `recoverable_from_backup` / `corrupted` accurately instead of masking corruption as `0 paired`.
+- **Zero-write steady state for paired credentials & serialized store locking**:
+  - Eliminated disk rewrites of `paired_browsers.json` on routine WebSocket reconnects, Service Worker wakes, heartbeats, disconnects, and command traffic; `last_seen_at` stays live in memory and disk writes occur only on explicit pairing, revocation, or actual `browser_name` / `extension_version` changes.
+  - Serialized all paired-store mutations under a relay mutex, verified disk persistence before sending `pair_ok`, immediately disconnected live sockets upon `/api/pair/revoke`, and listened for Windows shutdown/logoff/close signals alongside `Ctrl+C` / `SIGTERM`.
+  - When a store is corrupted with no valid backup, relay returns a distinct corruption `auth_err` (never `"Browser is not paired"`) so the extension preserves its stored credentials.
+- **Resilient extension startup & auto-reconnect state machine**:
+  - Extracted `extension/src/background/relay-client.ts` with concurrent connect coalescing, strict stale-socket event isolation, `HANDSHAKE_TIMEOUT_MS` stalled-connect recovery, backoff reset strictly after `auth_ok`/`pair_ok` (not raw TCP open), credential preservation on relay storage errors, top-level `KEEPALIVE_ALARM` guarantee, and popup wake-up probing.
+
 ## [0.2.1] - 2026-12-06
 
 ### Fixed

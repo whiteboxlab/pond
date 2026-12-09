@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pond",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Connect your browser to local AI agents via MCP and CLI with explicit pairing and visual handoff controls.",
   "minimum_chrome_version": "125",
   "icons": {
