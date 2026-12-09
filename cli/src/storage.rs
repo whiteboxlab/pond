@@ -56,7 +56,7 @@ fn replace_file_atomic_os(tmp_path: &Path, dst_path: &Path) -> std::io::Result<(
         .chain(std::iter::once(0))
         .collect();
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    let retry_delays_ms = [5u64, 10, 20, 40, 60, 80, 100, 150];
+    let retry_delays_ms = [5u64, 10, 20, 40, 60, 80, 100, 150, 200, 250];
 
     for (attempt, delay_ms) in std::iter::once(0u64).chain(retry_delays_ms).enumerate() {
         if delay_ms > 0 {
@@ -150,6 +150,68 @@ pub fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Read a file while absorbing transient Windows NTFS rename/antivirus sharing windows
+/// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`, or a brief
+/// `NotFound` gap while a sibling `.bak` or staging `.tmp` indicates an in-flight replacement).
+pub fn read_file_resilient(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+
+        let retry_delays_ms = [5u64, 10, 20, 40, 80, 120];
+        let bak_path = backup_path_for(path);
+        for (attempt, delay_ms) in std::iter::once(0u64).chain(retry_delays_ms).enumerate() {
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            match fs::read(path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => {
+                    let code = err.raw_os_error();
+                    let transient_lock = matches!(
+                        code,
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    );
+                    let transient_replace_gap = code == Some(ERROR_FILE_NOT_FOUND)
+                        && (path.is_file() || bak_path.is_file() || has_sibling_staging_tmp(path));
+                    if (!transient_lock && !transient_replace_gap)
+                        || attempt == retry_delays_ms.len()
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        fs::read(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
+#[cfg(windows)]
+fn has_sibling_staging_tmp(path: &Path) -> bool {
+    let (Some(parent), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let prefix = format!(".{base}.");
+    fs::read_dir(parent)
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Write a critical state file with a crash-safe mirrored `.bak` backup:
 /// 1. If the existing primary passes `is_valid_existing`, mirror it to `.bak` first so an abrupt
 ///    power loss mid-write always leaves a valid previous copy on disk.
@@ -165,7 +227,7 @@ where
 {
     let bak_path = backup_path_for(path);
     if path.is_file() {
-        if let Ok(existing_bytes) = fs::read(path) {
+        if let Ok(existing_bytes) = read_file_resilient(path) {
             if is_valid_existing(&existing_bytes) {
                 if let Ok(existing_str) = std::str::from_utf8(&existing_bytes) {
                     let _ = write_file_atomic(&bak_path, existing_str);
@@ -181,7 +243,9 @@ where
 /// Ensure `.bak` holds `expected_content`, writing only when absent or out-of-sync.
 pub fn ensure_backup_synced(path: &Path, expected_content: &str) {
     let bak_path = backup_path_for(path);
-    let already_matches = fs::read_to_string(&bak_path)
+    let already_matches = read_file_resilient(&bak_path)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
         .map(|s| s == expected_content)
         .unwrap_or(false);
     if !already_matches {
@@ -322,7 +386,7 @@ mod tests {
         let p_read = Arc::clone(&target);
         let reader = thread::spawn(move || {
             for _ in 0..200 {
-                let bytes = fs::read(&*p_read).unwrap();
+                let bytes = read_file_resilient(&p_read).unwrap();
                 assert!(!bytes.is_empty(), "reader saw 0-byte file under contention");
                 assert!(!bytes.contains(&0), "reader saw NUL bytes under contention");
                 let v: serde_json::Value =

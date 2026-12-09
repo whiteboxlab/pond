@@ -10,7 +10,7 @@ use thiserror::Error;
 
 pub use crate::storage::{
     backup_path_for, cleanup_stale_temp_files, ensure_backup_synced, quarantine_corrupt_file,
-    write_durable_with_backup, write_file_atomic,
+    read_file_resilient, write_durable_with_backup, write_file_atomic,
 };
 
 pub const DEFAULT_RELAY_PORT: u16 = 19816;
@@ -144,14 +144,14 @@ pub fn load_or_create_relay_token(paths: &PondPaths) -> Result<String, ConfigErr
     let backup = backup_path_for(primary);
 
     if primary.is_file() {
-        if let Ok(bytes) = fs::read(primary) {
+        if let Ok(bytes) = read_file_resilient(primary) {
             if let Some(token) = parse_relay_token_bytes(&bytes) {
                 ensure_backup_synced(primary, &format!("{token}\n"));
                 return Ok(token);
             }
         }
         if backup.is_file() {
-            if let Ok(bak_bytes) = fs::read(&backup) {
+            if let Ok(bak_bytes) = read_file_resilient(&backup) {
                 if let Some(token) = parse_relay_token_bytes(&bak_bytes) {
                     let _ = quarantine_corrupt_file(primary);
                     let content = format!("{token}\n");
@@ -162,7 +162,7 @@ pub fn load_or_create_relay_token(paths: &PondPaths) -> Result<String, ConfigErr
         }
         let _ = quarantine_corrupt_file(primary);
     } else if backup.is_file() {
-        if let Ok(bak_bytes) = fs::read(&backup) {
+        if let Ok(bak_bytes) = read_file_resilient(&backup) {
             if let Some(token) = parse_relay_token_bytes(&bak_bytes) {
                 let content = format!("{token}\n");
                 write_file_atomic(primary, &content)?;
@@ -313,7 +313,7 @@ fn parse_valid_paired_store_bytes(bytes: &[u8]) -> Result<PairedStore, String> {
 }
 
 fn read_valid_paired_store(path: &Path) -> Result<PairedStore, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
+    let bytes = read_file_resilient(path).map_err(|e| format!("read failed: {e}"))?;
     parse_valid_paired_store_bytes(&bytes)
 }
 
