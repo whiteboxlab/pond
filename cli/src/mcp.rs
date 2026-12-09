@@ -691,4 +691,49 @@ mod tests {
         assert!(fetched.contains("=== [1] A (https://a.test) [42ms] ==="));
         assert!(fetched.contains("ERROR: blocked"));
     }
+
+    #[tokio::test]
+    async fn mcp_tool_call_handles_unknown_tool_and_missing_required_args_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+
+        let unknown_tool = handle_rpc_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": { "name": "pond_nonexistent", "arguments": {} }
+            })
+            .to_string(),
+            &paths,
+            19816,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown_tool["result"]["isError"], true);
+
+        let bad_tabs_action = handle_rpc_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": "pond_tabs", "arguments": { "action": "bogus_action" } }
+            })
+            .to_string(),
+            &paths,
+            19816,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_tabs_action["result"]["isError"], true);
+
+        // Notification without id must return None (no response)
+        let notif = handle_rpc_line(
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+            &paths,
+            19816,
+        )
+        .await;
+        assert!(notif.is_none());
+    }
 }

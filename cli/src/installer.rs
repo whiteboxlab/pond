@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
-use crate::config::{write_file_atomic, PondPaths};
+use crate::config::PondPaths;
+use crate::storage::write_file_atomic;
 
 pub const RELAY_TASK_NAME: &str = "PondRelay";
 
@@ -550,5 +551,21 @@ mod tests {
         assert!(script.contains("-DontStopIfGoingOnBatteries"));
         assert!(script.contains("([TimeSpan]::Zero)"));
         assert!(script.contains(r"'C:\Users\O''Brien\Pond\pond.exe'"));
+    }
+
+    #[test]
+    fn invalid_existing_json_or_toml_is_not_clobbered_on_upsert() {
+        let dir = TempDir::new().unwrap();
+        let exe = PathBuf::from(r"C:\Tools\pond.exe");
+
+        let bad_json = dir.path().join("mcp_config.json");
+        fs::write(&bad_json, "{ invalid json").unwrap();
+        assert!(upsert_json_mcp(&bad_json, &exe, 19816, None).is_err());
+        assert_eq!(fs::read_to_string(&bad_json).unwrap(), "{ invalid json");
+
+        let bad_toml = dir.path().join("config.toml");
+        fs::write(&bad_toml, "[[[ broken toml").unwrap();
+        assert!(upsert_codex_toml(&bad_toml, &exe, 19816, None).is_err());
+        assert_eq!(fs::read_to_string(&bad_toml).unwrap(), "[[[ broken toml");
     }
 }

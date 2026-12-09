@@ -77,6 +77,15 @@ struct ConnectedBrowser {
     disconnect_tx: Option<oneshot::Sender<()>>,
 }
 
+struct BrowserSessionMeta {
+    browser_id: String,
+    conn_id: String,
+    browser_name: String,
+    extension_version: String,
+    connected_at: String,
+    last_active_ms: u64,
+}
+
 struct PendingCommand {
     conn_id: String,
     tx: oneshot::Sender<CommandResponse>,
@@ -125,6 +134,33 @@ impl RelayInnerState {
                 });
             }
         }
+    }
+
+    async fn register_connected_browser(
+        &self,
+        meta: BrowserSessionMeta,
+        out_tx: &mpsc::UnboundedSender<RelayToExt>,
+        disconnect_tx: oneshot::Sender<()>,
+    ) {
+        self.live_last_seen
+            .write()
+            .await
+            .insert(meta.browser_id.clone(), meta.connected_at.clone());
+        self.browsers.write().await.insert(
+            meta.browser_id.clone(),
+            ConnectedBrowser {
+                conn_id: meta.conn_id,
+                info: ConnectedBrowserInfo {
+                    browser_id: meta.browser_id,
+                    browser_name: meta.browser_name,
+                    extension_version: meta.extension_version,
+                    connected_at: meta.connected_at,
+                },
+                last_active_ms: AtomicU64::new(meta.last_active_ms),
+                tx: out_tx.clone(),
+                disconnect_tx: Some(disconnect_tx),
+            },
+        );
     }
 
     async fn push_activity(&self, entry: ActivityEntry) {
@@ -573,30 +609,24 @@ async fn authenticate_first_frame(
                 }
             }
 
-            state
-                .live_last_seen
-                .write()
-                .await
-                .insert(browser_id.clone(), now_str.clone());
             let _ = out_tx.send(RelayToExt::PairOk {
                 browser_id: browser_id.clone(),
                 shared_secret,
             });
-            state.browsers.write().await.insert(
-                browser_id.clone(),
-                ConnectedBrowser {
-                    conn_id: conn_id.to_string(),
-                    info: ConnectedBrowserInfo {
+            state
+                .register_connected_browser(
+                    BrowserSessionMeta {
                         browser_id: browser_id.clone(),
+                        conn_id: conn_id.to_string(),
                         browser_name,
                         extension_version,
                         connected_at: now_str,
+                        last_active_ms: now_ms,
                     },
-                    last_active_ms: AtomicU64::new(now_ms),
-                    tx: out_tx.clone(),
-                    disconnect_tx: Some(disconnect_tx),
-                },
-            );
+                    out_tx,
+                    disconnect_tx,
+                )
+                .await;
             Some(browser_id)
         }
         ExtToRelay::Auth {
@@ -666,29 +696,23 @@ async fn authenticate_first_frame(
                 }
             }
 
-            state
-                .live_last_seen
-                .write()
-                .await
-                .insert(browser_id.clone(), now_str.clone());
             let _ = out_tx.send(RelayToExt::AuthOk {
                 browser_id: browser_id.clone(),
             });
-            state.browsers.write().await.insert(
-                browser_id.clone(),
-                ConnectedBrowser {
-                    conn_id: conn_id.to_string(),
-                    info: ConnectedBrowserInfo {
+            state
+                .register_connected_browser(
+                    BrowserSessionMeta {
                         browser_id: browser_id.clone(),
+                        conn_id: conn_id.to_string(),
                         browser_name,
                         extension_version,
                         connected_at: now_str,
+                        last_active_ms: now_ms,
                     },
-                    last_active_ms: AtomicU64::new(now_ms),
-                    tx: out_tx.clone(),
-                    disconnect_tx: Some(disconnect_tx),
-                },
-            );
+                    out_tx,
+                    disconnect_tx,
+                )
+                .await;
             Some(browser_id)
         }
         _ => None,
@@ -1450,6 +1474,266 @@ mod tests {
             other => panic!("expected AuthErr(not paired), got {other:?}"),
         }
 
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn pairing_brute_force_5_wrong_codes_invalidates_pending_code() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let pair_resp: PairStartResponse = http
+            .post(format!("http://{addr}/api/pair/start"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        for _ in 0..MAX_PAIR_ATTEMPTS {
+            let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let _ = rx.next().await.unwrap().unwrap();
+            tx.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&ExtToRelay::PairRequest {
+                    code: "ZZZZ-ZZZZ".to_string(),
+                    browser_name: "Chrome".to_string(),
+                    extension_version: "0.2.2".to_string(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let reply = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<RelayToExt>(&reply).unwrap(),
+                RelayToExt::PairErr { .. }
+            ));
+        }
+
+        // 6th attempt using the previously valid code must now fail because pending_pair was wiped
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let _ = rx.next().await.unwrap().unwrap();
+        tx.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ExtToRelay::PairRequest {
+                code: pair_resp.code,
+                browser_name: "Chrome".to_string(),
+                extension_version: "0.2.2".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let reply = rx.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<RelayToExt>(&reply).unwrap(),
+            RelayToExt::PairErr { .. }
+        ));
+
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_untrusted_http_origins_with_403() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths, 0).await.unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for evil_origin in ["https://evil.example", "http://127.0.0.1:3000", "null"] {
+            let resp = http
+                .get(format!("http://{addr}/ws"))
+                .header(header::ORIGIN, evil_origin)
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "Origin '{evil_origin}' should be rejected with 403"
+            );
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn hell_loop_5_restarts_with_alternating_corruption_and_stale_tmp_files() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Initial pair
+        let (addr0, sd0, h0) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let (browser_id, secret, tx0, rx0) =
+            pair_test_browser(addr0, &token, &http, "Google Chrome", "0.2.2").await;
+        drop(tx0);
+        drop(rx0);
+        let _ = sd0.send(());
+        let _ = h0.await;
+
+        let bak_path = backup_path_for(&paths.paired_browsers_path);
+        for round in 0..5usize {
+            // Plant orphan temp files on every cycle
+            std::fs::write(
+                paths.home_dir.join(format!(".paired_browsers.json.crash-{round}.tmp")),
+                "partial-crash-garbage",
+            )
+            .unwrap();
+
+            match round {
+                0 => std::fs::write(&paths.paired_browsers_path, vec![0u8; 347]).unwrap(),
+                1 => std::fs::write(&paths.paired_browsers_path, b"").unwrap(),
+                2 => std::fs::remove_file(&paths.paired_browsers_path).unwrap(),
+                3 => std::fs::write(&bak_path, vec![0u8; 200]).unwrap(),
+                _ => std::fs::write(&paths.paired_browsers_path, "{\"browsers\":{\"half").unwrap(),
+            }
+
+            let (addr, sd, h) = start_relay_server(paths.clone(), 0).await.unwrap();
+            let (reply, tx, rx) =
+                auth_test_browser(addr, &browser_id, &secret, "Google Chrome", "0.2.2").await;
+            assert!(
+                matches!(reply, RelayToExt::AuthOk { .. }),
+                "hell loop round {round} failed: {reply:?}"
+            );
+
+            // Stale .tmp files must be swept on startup
+            let tmp_left = std::fs::read_dir(&paths.home_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(tmp_left, 0, "stale .tmp leaked in round {round}");
+
+            drop(tx);
+            drop(rx);
+            let _ = sd.send(());
+            let _ = h.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_20_ws_auth_and_pair_list_storm_zero_corruption_zero_rewrite() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (browser_id, secret, tx0, rx0) =
+            pair_test_browser(addr, &token, &http, "Google Chrome", "0.2.2").await;
+        drop(tx0);
+        drop(rx0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let before_bytes = std::fs::read(&paths.paired_browsers_path).unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let bid = browser_id.clone();
+            let sec = secret.clone();
+            tasks.push(tokio::spawn(async move {
+                let (reply, tx, rx) =
+                    auth_test_browser(addr, &bid, &sec, "Google Chrome", "0.2.2").await;
+                assert!(matches!(reply, RelayToExt::AuthOk { .. }));
+                drop(tx);
+                drop(rx);
+            }));
+        }
+        for _ in 0..10 {
+            let client = http.clone();
+            let tok = token.clone();
+            tasks.push(tokio::spawn(async move {
+                let res: PairListResponse = client
+                    .get(format!("http://{addr}/api/pair/list"))
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(res.browsers.len(), 1);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(std::fs::read(&paths.paired_browsers_path).unwrap(), before_bytes);
+
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_5_concurrent_in_flight_commands_immediately() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_bid, _sec, ws_tx, mut ws_rx) =
+            pair_test_browser(addr, &token, &http, "Chrome", "0.2.2").await;
+
+        let dropper = tokio::spawn(async move {
+            // Receive first command then drop socket while all 5 are in flight
+            let _ = ws_rx.next().await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(ws_tx);
+            drop(ws_rx);
+        });
+
+        let t0 = Instant::now();
+        let mut reqs = Vec::new();
+        for i in 0..5 {
+            let client = http.clone();
+            let tok = token.clone();
+            reqs.push(tokio::spawn(async move {
+                client
+                    .post(format!("http://{addr}/api/cmd"))
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .json(&CommandRequest {
+                        browser_id: None,
+                        method: "wait".to_string(),
+                        params: serde_json::json!({ "target": format!("#never-{i}") }),
+                        timeout_ms: Some(15_000),
+                    })
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<CommandResponse>()
+                    .await
+                    .unwrap()
+            }));
+        }
+
+        for r in reqs {
+            let resp = r.await.unwrap();
+            assert!(!resp.ok);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "5 concurrent commands should fail fast on disconnect, took {:?}",
+            t0.elapsed()
+        );
+
+        let _ = dropper.await;
         let _ = shutdown_tx.send(());
         let _ = handle.await;
     }

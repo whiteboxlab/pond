@@ -3,15 +3,17 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+pub use crate::storage::{
+    backup_path_for, cleanup_stale_temp_files, ensure_backup_synced, quarantine_corrupt_file,
+    write_durable_with_backup, write_file_atomic,
+};
+
 pub const DEFAULT_RELAY_PORT: u16 = 19816;
-const MAX_CORRUPT_ARCHIVES: usize = 3;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -116,216 +118,6 @@ pub fn random_hex(num_bytes: usize) -> String {
     hex::encode(buf)
 }
 
-pub fn backup_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".bak");
-    PathBuf::from(os)
-}
-
-#[cfg(windows)]
-fn replace_file_atomic_os(tmp_path: &Path, dst_path: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-
-    extern "system" {
-        fn MoveFileExW(
-            lp_existing_file_name: *const u16,
-            lp_new_file_name: *const u16,
-            dw_flags: u32,
-        ) -> i32;
-    }
-
-    let src_w: Vec<u16> = tmp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_w: Vec<u16> = dst_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    let retry_delays_ms = [5u64, 10, 20, 40, 60, 80, 100, 150];
-
-    for (attempt, delay_ms) in std::iter::once(0u64)
-        .chain(retry_delays_ms)
-        .enumerate()
-    {
-        if delay_ms > 0 {
-            thread::sleep(Duration::from_millis(delay_ms));
-        }
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
-        if ok != 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        let retryable = matches!(
-            err.raw_os_error(),
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-        );
-        if !retryable || attempt == retry_delays_ms.len() {
-            return Err(err);
-        }
-    }
-    Err(std::io::Error::other("MoveFileExW exhausted retries"))
-}
-
-#[cfg(not(windows))]
-fn replace_file_atomic_os(tmp_path: &Path, dst_path: &Path) -> std::io::Result<()> {
-    fs::rename(tmp_path, dst_path)?;
-    if let Some(parent) = dst_path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
-/// Crash-safe atomic write: writes to a sibling temporary file, calls `sync_all()`
-/// (`FlushFileBuffers` / `fsync`) before closing, then atomically replaces the target
-/// with write-through semantics and bounded Windows sharing-violation retries.
-/// Never falls back to truncating the live target file in place.
-pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let pid = std::process::id();
-    let base_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("pond");
-    let mut tmp_path = None;
-    let mut file = None;
-    for _ in 0..8 {
-        let candidate = path.with_file_name(format!(".{base_name}.{pid}-{}.tmp", random_hex(4)));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                tmp_path = Some(candidate);
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(ConfigError::Io(e)),
-        }
-    }
-    let tmp_path = tmp_path
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to allocate temp file"))?;
-    let mut file = file.expect("temp file handle must be present");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io(err));
-    }
-
-    if let Err(err) = replace_file_atomic_os(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io(err));
-    }
-    Ok(())
-}
-
-/// Write a critical state file with a crash-safe mirrored `.bak` backup:
-/// 1. If the existing primary file passes `is_valid_existing`, persist it to `.bak` first
-///    so a power loss mid-update always leaves a valid previous copy on disk.
-/// 2. Atomically write + flush the new content to the primary file.
-/// 3. Atomically mirror the new content to `.bak` so both copies hold the latest state.
-pub fn write_durable_with_backup<F>(
-    path: &Path,
-    new_content: &str,
-    is_valid_existing: F,
-) -> Result<(), ConfigError>
-where
-    F: Fn(&[u8]) -> bool,
-{
-    let bak_path = backup_path_for(path);
-    if path.is_file() {
-        if let Ok(existing_bytes) = fs::read(path) {
-            if is_valid_existing(&existing_bytes) {
-                if let Ok(existing_str) = std::str::from_utf8(&existing_bytes) {
-                    let _ = write_file_atomic(&bak_path, existing_str);
-                }
-            }
-        }
-    }
-    write_file_atomic(path, new_content)?;
-    // Best-effort mirror to `.bak` after primary succeeds so even a subsequent corruption
-    // of the primary can recover the newest state.
-    let _ = write_file_atomic(&bak_path, new_content);
-    Ok(())
-}
-
-/// Move a corrupted file aside to `<name>.corrupt.<millis>` for diagnostics and prune old copies.
-pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
-    if !path.is_file() {
-        return None;
-    }
-    let parent = path.parent()?;
-    let base_name = path.file_name()?.to_str()?;
-    let prefix = format!("{base_name}.corrupt.");
-    let target = parent.join(format!("{prefix}{}-{}", now_unix_millis(), random_hex(2)));
-    if fs::rename(path, &target).is_err() {
-        return None;
-    }
-    // Prune older quarantine snapshots so disk usage stays bounded.
-    if let Ok(entries) = fs::read_dir(parent) {
-        let mut archives: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-            })
-            .collect();
-        archives.sort();
-        if archives.len() > MAX_CORRUPT_ARCHIVES {
-            let remove_count = archives.len() - MAX_CORRUPT_ARCHIVES;
-            for old in archives.into_iter().take(remove_count) {
-                let _ = fs::remove_file(old);
-            }
-        }
-    }
-    Some(target)
-}
-
-/// Remove orphaned `.tmp` staging files left behind by an abrupt crash or power loss.
-pub fn cleanup_stale_temp_files(home_dir: &Path) {
-    let Ok(entries) = fs::read_dir(home_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') && name.ends_with(".tmp") && path.is_file() {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
 pub fn is_valid_relay_token(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.len() >= 32
@@ -346,16 +138,6 @@ fn parse_relay_token_bytes(bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn ensure_backup_synced(path: &Path, expected_content: &str) {
-    let bak_path = backup_path_for(path);
-    let already_matches = fs::read_to_string(&bak_path)
-        .map(|s| s == expected_content)
-        .unwrap_or(false);
-    if !already_matches {
-        let _ = write_file_atomic(&bak_path, expected_content);
-    }
-}
-
 pub fn load_or_create_relay_token(paths: &PondPaths) -> Result<String, ConfigError> {
     paths.ensure_dir()?;
     let primary = &paths.relay_token_path;
@@ -368,7 +150,6 @@ pub fn load_or_create_relay_token(paths: &PondPaths) -> Result<String, ConfigErr
                 return Ok(token);
             }
         }
-        // Primary exists but is corrupted (e.g. NUL-filled after power loss).
         if backup.is_file() {
             if let Ok(bak_bytes) = fs::read(&backup) {
                 if let Some(token) = parse_relay_token_bytes(&bak_bytes) {
@@ -653,7 +434,8 @@ impl PairedStore {
 
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let raw = format!("{}\n", serde_json::to_string_pretty(self)?);
-        write_durable_with_backup(path, &raw, |b| parse_valid_paired_store_bytes(b).is_ok())
+        write_durable_with_backup(path, &raw, |b| parse_valid_paired_store_bytes(b).is_ok())?;
+        Ok(())
     }
 
     pub fn upsert(&mut self, record: PairedBrowser) {
@@ -668,6 +450,9 @@ impl PairedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::MAX_CORRUPT_ARCHIVES;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn sample_browser(id: &str, version: &str) -> PairedBrowser {
@@ -925,5 +710,145 @@ mod tests {
             PairedStore::inspect(&path),
             StoreHealth::Healthy { backup_present: true, .. }
         ));
+    }
+
+    #[test]
+    fn byte_by_byte_truncation_fuzz_recovers_100_percent_from_backup() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("paired_browsers.json");
+        let mut store = PairedStore::default();
+        store.upsert(sample_browser("br-alpha", "0.2.2"));
+        store.upsert(sample_browser("br-beta", "0.2.2"));
+        store.upsert(sample_browser("br-gamma", "0.2.2"));
+        store.save(&path).unwrap();
+
+        let original_bytes = fs::read(&path).unwrap();
+        let trimmed_len = original_bytes
+            .iter()
+            .rposition(|&b| !b.is_ascii_whitespace())
+            .expect("non-empty JSON")
+            + 1;
+        assert!(trimmed_len > 200);
+
+        // Truncate at EVERY single byte offset before the closing '}' and prove 100% lossless recovery
+        for cut in 0..trimmed_len {
+            fs::write(&path, &original_bytes[..cut]).unwrap();
+            let (recovered, outcome) = PairedStore::load_with_recovery(&path)
+                .unwrap_or_else(|e| panic!("failed to recover truncation at byte {cut}: {e}"));
+            assert_eq!(
+                recovered, store,
+                "recovered store diverged at truncation offset {cut}"
+            );
+            assert!(
+                matches!(outcome, StoreLoadOutcome::RecoveredFromBackup { .. }),
+                "expected backup recovery at offset {cut}, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_nul_and_bitflip_injection_at_head_mid_tail_recovers_from_backup() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("paired_browsers.json");
+        let mut store = PairedStore::default();
+        store.upsert(sample_browser("br-bitflip", "0.2.2"));
+        store.save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        for pos in [0usize, original.len() / 2, original.len() - 1] {
+            let mut nul_injected = original.clone();
+            nul_injected[pos] = 0x00;
+            fs::write(&path, &nul_injected).unwrap();
+            let (rec1, out1) = PairedStore::load_with_recovery(&path).unwrap();
+            assert_eq!(rec1, store);
+            assert!(matches!(out1, StoreLoadOutcome::RecoveredFromBackup { .. }));
+
+            let mut invalid_utf8 = original.clone();
+            invalid_utf8[pos] = 0xFF;
+            fs::write(&path, &invalid_utf8).unwrap();
+            let (rec2, out2) = PairedStore::load_with_recovery(&path).unwrap();
+            assert_eq!(rec2, store);
+            assert!(matches!(out2, StoreLoadOutcome::RecoveredFromBackup { .. }));
+        }
+    }
+
+    #[test]
+    fn malformed_schema_json_is_rejected_and_healed_from_backup() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("paired_browsers.json");
+        let mut store = PairedStore::default();
+        store.upsert(sample_browser("br-schema", "0.2.2"));
+        store.save(&path).unwrap();
+
+        let malformed_payloads = [
+            "[]",
+            "null",
+            "\"hello\"",
+            "{\"browsers\":{\"\":{\"browser_id\":\"\",\"browser_name\":\"Chrome\",\"shared_secret\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"paired_at\":\"2026-01-01T00:00:00Z\",\"last_seen_at\":\"2026-01-01T00:00:00Z\",\"extension_version\":\"0.2.2\"}}}",
+            "{\"browsers\":{\"br-bad\":{\"browser_id\":\"br-bad\",\"browser_name\":\"Chrome\",\"shared_secret\":\"short\",\"paired_at\":\"2026-01-01T00:00:00Z\",\"last_seen_at\":\"2026-01-01T00:00:00Z\",\"extension_version\":\"0.2.2\"}}}",
+            "{\"browsers\":{\"br-bad\":{\"browser_id\":\"br-bad\",\"browser_name\":\"Chrome\",\"shared_secret\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\",\"paired_at\":\"2026-01-01T00:00:00Z\",\"last_seen_at\":\"2026-01-01T00:00:00Z\",\"extension_version\":\"0.2.2\"}}}",
+        ];
+
+        for payload in malformed_payloads {
+            fs::write(&path, payload).unwrap();
+            let (recovered, outcome) = PairedStore::load_with_recovery(&path).unwrap();
+            assert_eq!(recovered, store);
+            assert!(matches!(outcome, StoreLoadOutcome::RecoveredFromBackup { .. }));
+        }
+    }
+
+    #[test]
+    fn multi_browser_btreemap_loads_are_deterministic_and_zero_write() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("paired_browsers.json");
+        let bak = backup_path_for(&path);
+        let mut store = PairedStore::default();
+        for id in ["br-z9", "br-a1", "br-m5", "br-c3", "br-k7"] {
+            store.upsert(sample_browser(id, "0.2.2"));
+        }
+        store.save(&path).unwrap();
+
+        let primary_bytes = fs::read(&path).unwrap();
+        let bak_bytes = fs::read(&bak).unwrap();
+        assert_eq!(primary_bytes, bak_bytes);
+        let bak_mtime_before = fs::metadata(&bak).unwrap().modified().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        for _ in 0..10 {
+            let (loaded, outcome) = PairedStore::load_with_recovery(&path).unwrap();
+            assert_eq!(outcome, StoreLoadOutcome::Clean);
+            assert_eq!(loaded.browsers.len(), 5);
+        }
+        let bak_mtime_after = fs::metadata(&bak).unwrap().modified().unwrap();
+        assert_eq!(bak_mtime_before, bak_mtime_after);
+    }
+
+    #[test]
+    fn relay_token_rejects_malformed_variants_and_recovers_from_backup() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let original = load_or_create_relay_token(&paths).unwrap();
+
+        let bad_payloads: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"   \n\t ".to_vec(),
+            b"too-short-hex".to_vec(),
+            format!("{}z\n", "a".repeat(63)).into_bytes(),
+            format!("{}\0{}\n", &original[..16], &original[16..]).into_bytes(),
+            vec![0xFFu8; 64],
+        ];
+        for bad in bad_payloads {
+            fs::write(&paths.relay_token_path, &bad).unwrap();
+            let recovered = load_or_create_relay_token(&paths).unwrap();
+            assert_eq!(recovered, original);
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_handles_boundaries() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdee"));
+        assert!(!constant_time_eq(b"abcdef", b"abcde"));
     }
 }

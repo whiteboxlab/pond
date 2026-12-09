@@ -1,87 +1,36 @@
 import type { ManagedTabInfo, PondSettings } from "../shared/protocol";
+import { captureTabScreenshotViaCdp } from "./cdp-screenshot";
 import { installPondPageRuntime, POND_RT_VERSION, type PondPageRuntime } from "./page-runtime";
+import {
+  formatPondGroupTitle,
+  isPondGroupTitle,
+  isRestrictedWebStoreUrl,
+  isUrlAllowed,
+  type CompositorState,
+  type DialogPolicy,
+  type DialogRecord,
+  type OpenedChildTab,
+  type PondGroupSummary,
+  type PondWindowSummary,
+  type WaitUntilMode,
+} from "./url-policy";
 
-const BLOCKED_SCHEMES = [
-  "chrome://",
-  "chrome-extension://",
-  "chrome-untrusted://",
-  "chrome-search://",
-  "edge://",
-  "devtools://",
-  "file://",
-  "filesystem:",
-  "view-source:",
-  "about:config",
-];
-
-const RESTRICTED_STORE_HOSTS = [
-  "chromewebstore.google.com",
-  "chrome.google.com/webstore",
-  "microsoftedge.microsoft.com/addons",
-];
+export {
+  formatPondGroupTitle,
+  isPondGroupTitle,
+  isRestrictedWebStoreUrl,
+  isUrlAllowed,
+  type CompositorState,
+  type DialogPolicy,
+  type DialogRecord,
+  type OpenedChildTab,
+  type PondGroupSummary,
+  type PondWindowSummary,
+  type WaitUntilMode,
+};
 
 const SESSION_STATE_KEY = "pond_hub_state_v1";
 const RUNTIME_INSTALL_EXPR = `(${installPondPageRuntime.toString()})(${POND_RT_VERSION})`;
-
-export function isUrlAllowed(url: string): boolean {
-  const lower = url.trim().toLowerCase();
-  return !BLOCKED_SCHEMES.some((prefix) => lower.startsWith(prefix));
-}
-
-export function isRestrictedWebStoreUrl(url: string): boolean {
-  const lower = url.trim().toLowerCase();
-  return RESTRICTED_STORE_HOSTS.some((marker) => lower.includes(marker));
-}
-
-export function isPondGroupTitle(title?: string): boolean {
-  if (!title) return false;
-  return title === "Pond" || /^Pond \d+$/.test(title);
-}
-
-export function formatPondGroupTitle(count: number): string {
-  return count > 0 ? `Pond ${count}` : "Pond";
-}
-
-export interface DialogPolicy {
-  accept: boolean;
-  promptText?: string;
-}
-
-export interface DialogRecord {
-  type: string;
-  message: string;
-  defaultPrompt: string;
-  url: string;
-  accepted: boolean;
-  promptText?: string;
-  timestamp: number;
-}
-
-export interface OpenedChildTab {
-  tabId: number;
-  url: string;
-  title: string;
-  session: string;
-}
-
-export interface PondGroupSummary {
-  id: number;
-  windowId: number;
-  title: string;
-  collapsed: boolean;
-  tabCount: number;
-}
-
-export interface PondWindowSummary {
-  id: number;
-  focused: boolean;
-  state: string;
-  type: string;
-  alwaysOnTop: boolean;
-}
-
-export type WaitUntilMode = "domcontentloaded" | "load" | "networkidle" | "commit";
-export type CompositorState = "unknown" | "active" | "suspended";
 
 interface InternalTabRecord {
   tabId: number;
@@ -1915,7 +1864,7 @@ export class DebuggerHub {
     return (res.result ?? {}) as { objectId?: string };
   }
 
-  // ---------- Screenshot (Skip 5.5s Dead Timeout When Compositor Known Suspended!) ----------
+  // ---------- Screenshot (Delegated to Silent-First CDP Screenshot Engine) ----------
   async captureTabScreenshot(
     tabId: number,
     fullPage: boolean,
@@ -1923,113 +1872,21 @@ export class DebuggerHub {
     format: "png" | "jpeg" | "webp" = "png",
     quality?: number,
   ): Promise<{ base64: string; mimeType: string }> {
-    const mimeType =
-      format === "jpeg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
-    const cdpParams: Record<string, unknown> = {
-      format,
-      fromSurface: true,
-      captureBeyondViewport: fullPage,
-    };
-    if (format !== "png") {
-      cdpParams.quality = Math.max(1, Math.min(100, quality ?? 82));
-    }
-
-    const take = () => this.sendCdp<{ data: string }>(tabId, "Page.captureScreenshot", cdpParams, 8_000);
-
-    const fastFocusSwitch = async (): Promise<{ base64: string; mimeType: string }> => {
-      const targetInfo = await chrome.tabs.get(tabId);
-      if (targetInfo.windowId !== undefined && chrome.windows?.get) {
-        const win = await chrome.windows.get(targetInfo.windowId).catch(() => undefined);
-        if (win?.state === "minimized") {
-          throw new Error(
-            "Chrome window is minimized; restore the browser window before capturing a screenshot.",
-          );
-        }
-      }
-      const prevTabs =
-        targetInfo.windowId !== undefined
-          ? await chrome.tabs.query({ active: true, windowId: targetInfo.windowId })
-          : [];
-      const prevActiveId = prevTabs[0]?.id;
-      let groupIdToCollapse: number | undefined;
-      if (targetInfo.groupId !== undefined && targetInfo.groupId >= 0 && chrome.tabGroups) {
-        try {
-          const grp = await chrome.tabGroups.get(targetInfo.groupId);
-          if (grp.collapsed) groupIdToCollapse = grp.id;
-        } catch {
-          // ignore
-        }
-      }
-
-      try {
-        if (groupIdToCollapse !== undefined) {
-          this.suppressExpandUntilByGroup.delete(groupIdToCollapse);
-          await chrome.tabGroups.update(groupIdToCollapse, { collapsed: false }).catch(() => {});
-        }
-        await chrome.tabs.update(tabId, { active: true });
-        await new Promise((r) => setTimeout(r, 120));
-        const shot = await Promise.race<{ data: string } | null>([
-          take().catch(() => null),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
-        ]);
-        if (shot?.data) {
-          this.markCompositorActive(tabId);
-          return { base64: shot.data, mimeType };
-        }
-        throw new Error("Timed out capturing screenshot (browser window may be minimized or occluded)");
-      } finally {
-        if (prevActiveId !== undefined && prevActiveId !== tabId) {
-          await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
-        }
-        if (groupIdToCollapse !== undefined) {
-          this.markProgrammaticGroupChange(groupIdToCollapse, 1200);
-          await chrome.tabGroups.update(groupIdToCollapse, { collapsed: true }).catch(() => {});
-        }
-      }
-    };
-
-    // Always attempt silent capture FIRST (even if click probe saw suspended input,
-    // Page.captureScreenshot often still succeeds without expanding the Pond group or touching focus!).
-    const direct = await Promise.race<string | null>([
-      take()
-        .then((r) => r.data)
-        .catch(() => null),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), allowFocus ? 1200 : 2500)),
-    ]);
-    if (direct) {
-      this.markCompositorActive(tabId);
-      return { base64: direct, mimeType };
-    }
-
-    // Silent repaint nudge for background tab without stealing focus or expanding tab group
-    await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(
-      () => {},
-    );
-    await this.evalExpr(
+    return captureTabScreenshotViaCdp(
+      {
+        sendCdp: (tid, method, params, timeoutMs) => this.sendCdp(tid, method, params, timeoutMs),
+        evalExpr: (tid, expr, world) => this.evalExpr(tid, expr, world),
+        markCompositorActive: (tid) => this.markCompositorActive(tid),
+        markCompositorSuspended: (tid) => this.markCompositorSuspended(tid),
+        clearProgrammaticGroupSuppression: (gid) => this.suppressExpandUntilByGroup.delete(gid),
+        markProgrammaticGroupChange: (gid, durationMs) =>
+          this.markProgrammaticGroupChange(gid, durationMs),
+      },
       tabId,
-      "(() => { void document.documentElement?.offsetHeight; return true; })()",
-      "ISOLATED",
-    ).catch(() => {});
-
-    const silentRetry = await Promise.race<string | null>([
-      take()
-        .then((r) => r.data)
-        .catch(() => null),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-    ]);
-    if (silentRetry) {
-      this.markCompositorActive(tabId);
-      return { base64: silentRetry, mimeType };
-    }
-
-    if (allowFocus) {
-      this.markCompositorSuspended(tabId);
-      return fastFocusSwitch();
-    }
-
-    this.markCompositorSuspended(tabId);
-    throw new Error(
-      "Background tab compositor is suspended; pass allow_focus=true (or uncollapse the tab) to capture a screenshot without stealing OS focus by default.",
+      fullPage,
+      allowFocus,
+      format,
+      quality,
     );
   }
 

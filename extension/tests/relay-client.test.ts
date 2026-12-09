@@ -2,11 +2,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HANDSHAKE_TIMEOUT_MS,
   isExplicitUnpairedReason,
+  MAX_WS_PAYLOAD_BYTES,
+  RECONNECT_DELAYS_MS,
   RELAY_STALE_MS,
   RelayConnectionClient,
   WS_STATE,
   type WebSocketLike,
 } from "../src/background/relay-client";
+import { loadCredentials } from "../src/shared/storage";
 import type { ConnectionState, PairingCredentials, PondSettings } from "../src/shared/protocol";
 
 class FakeWebSocket implements WebSocketLike {
@@ -84,6 +87,7 @@ async function waitForCondition(check: () => boolean, maxTicks = 50): Promise<vo
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("RelayConnectionClient resilience & auto-reconnect", () => {
@@ -398,5 +402,206 @@ describe("RelayConnectionClient resilience & auto-reconnect", () => {
     await flushMicrotasks();
     expect(sockets[2].closed).toBe(true);
     expect(sockets).toHaveLength(4);
+  });
+
+  it("caps reconnect backoff across 20 consecutive boot failures and resets cleanly once relay arrives", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const sockets: FakeWebSocket[] = [];
+    const client = new RelayConnectionClient(DEFAULT_SETTINGS, {
+      loadSettings: async () => DEFAULT_SETTINGS,
+      loadCredentials: async () => SAMPLE_CREDS,
+      saveCredentials: async () => {},
+      onSettingsLoaded: () => {},
+      onCommand: async () => {},
+      onStateChange: () => {},
+      getBrowserLabel: () => "Google Chrome",
+      extVersion: "0.2.2",
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      now: () => Date.now(),
+    });
+
+    await client.connectIfNeeded();
+    for (let i = 0; i < 20; i += 1) {
+      sockets[sockets.length - 1].emitConnectionRefused();
+      await flushMicrotasks();
+      const expectedDelay = RECONNECT_DELAYS_MS[Math.min(i, RECONNECT_DELAYS_MS.length - 1)];
+      await vi.advanceTimersByTimeAsync(expectedDelay);
+      await flushMicrotasks();
+    }
+    expect(sockets).toHaveLength(21);
+    expect(client.getReconnectAttempt()).toBe(20);
+
+    const liveWs = sockets[20];
+    liveWs.emitOpen();
+    liveWs.emitMessage({ type: "auth_ok", browser_id: SAMPLE_CREDS.browserId });
+    await flushMicrotasks();
+    expect(client.getState().connectionState).toBe("connected");
+    expect(client.getReconnectAttempt()).toBe(0);
+  });
+
+  it("handles rapid double pairWithCode calls and timeout cleanup without leaking pendingPairCode", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const sockets: FakeWebSocket[] = [];
+    let creds: PairingCredentials | null = { ...SAMPLE_CREDS };
+
+    const client = new RelayConnectionClient(DEFAULT_SETTINGS, {
+      loadSettings: async () => DEFAULT_SETTINGS,
+      loadCredentials: async () => creds,
+      saveCredentials: async (next) => {
+        creds = next;
+      },
+      onSettingsLoaded: () => {},
+      onCommand: async () => {},
+      onStateChange: () => {},
+      getBrowserLabel: () => "Google Chrome",
+      extVersion: "0.2.2",
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      now: () => Date.now(),
+    });
+
+    // Rapid double pair call: first must reject cleanly, second times out cleanly
+    const p1 = client.pairWithCode("AAAA-1111", 500);
+    const p2 = client.pairWithCode("BBBB-2222", 500);
+    const r1 = await p1;
+    expect(r1.ok).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(600);
+    const r2 = await p2;
+    expect(r2.ok).toBe(false);
+    expect(r2.error).toContain("超时");
+
+    // Subsequent normal auth connect must NOT send stale pair_request ("BBBB-2222")
+    await client.forceReconnect();
+    const ws = sockets[sockets.length - 1];
+    ws.emitOpen();
+    ws.emitMessage({ type: "challenge", nonce: "after-timeout-nonce" });
+    await waitForCondition(() => ws.sent.length > 0);
+    const frame = JSON.parse(ws.sent[0]) as { type: string };
+    expect(frame.type).toBe("auth");
+  });
+
+  it("cancels in-flight connect cleanly if unpair() runs during async settings load", async () => {
+    const sockets: FakeWebSocket[] = [];
+    let releaseSettings!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseSettings = resolve;
+    });
+    let creds: PairingCredentials | null = { ...SAMPLE_CREDS };
+
+    const client = new RelayConnectionClient(DEFAULT_SETTINGS, {
+      loadSettings: async () => {
+        await gate;
+        return DEFAULT_SETTINGS;
+      },
+      loadCredentials: async () => creds,
+      saveCredentials: async (next) => {
+        creds = next;
+      },
+      onSettingsLoaded: () => {},
+      onCommand: async () => {},
+      onStateChange: () => {},
+      getBrowserLabel: () => "Google Chrome",
+      extVersion: "0.2.2",
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const connectP = client.connectIfNeeded();
+    await client.unpair();
+    releaseSettings();
+    await connectP;
+
+    expect(creds).toBeNull();
+    expect(sockets).toHaveLength(0);
+    expect(client.getState().connectionState).toBe("disconnected");
+  });
+
+  it("guards against >32 MB cmd_result frames and ignores malformed non-JSON relay frames", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const client = new RelayConnectionClient(DEFAULT_SETTINGS, {
+      loadSettings: async () => DEFAULT_SETTINGS,
+      loadCredentials: async () => SAMPLE_CREDS,
+      saveCredentials: async () => {},
+      onSettingsLoaded: () => {},
+      onCommand: async () => {},
+      onStateChange: () => {},
+      getBrowserLabel: () => "Google Chrome",
+      extVersion: "0.2.2",
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    await client.connectIfNeeded();
+    const ws = sockets[0];
+    ws.emitOpen();
+    ws.emitMessage({ type: "auth_ok", browser_id: SAMPLE_CREDS.browserId });
+    await flushMicrotasks();
+
+    // Malformed non-JSON frame must not throw or disconnect
+    ws.onmessage?.({ data: "{not valid json" });
+    expect(client.getState().connectionState).toBe("connected");
+
+    // Oversized >32 MB cmd_result must be replaced with a clean error frame
+    client.sendFrame({
+      type: "cmd_result",
+      id: "c-huge",
+      ok: true,
+      result: "x".repeat(MAX_WS_PAYLOAD_BYTES + 128),
+    });
+    expect(ws.sent).toHaveLength(1);
+    const sent = JSON.parse(ws.sent[0]) as { id: string; ok: boolean; error?: string };
+    expect(sent.id).toBe("c-huge");
+    expect(sent.ok).toBe(false);
+    expect(sent.error).toContain("32 MB");
+  });
+
+  it("loadCredentials safely rejects malformed or partial credential objects in chrome.storage.local", async () => {
+    const badEntries = [
+      undefined,
+      null,
+      {},
+      { browserId: "", sharedSecret: "a".repeat(64) },
+      { browserId: "br-1", sharedSecret: "   " },
+      { browserId: 12345, sharedSecret: "a".repeat(64) },
+    ];
+    for (const entry of badEntries) {
+      vi.stubGlobal("chrome", {
+        storage: {
+          local: {
+            get: vi.fn(async () => ({ pond_credentials: entry })),
+          },
+        },
+      });
+      expect(await loadCredentials()).toBeNull();
+    }
+
+    vi.stubGlobal("chrome", {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({
+            pond_credentials: { browserId: "br-valid", sharedSecret: "ab".repeat(32) },
+          })),
+        },
+      },
+    });
+    expect(await loadCredentials()).toEqual({
+      browserId: "br-valid",
+      browserName: "Google Chrome",
+      sharedSecret: "ab".repeat(32),
+    });
   });
 });
