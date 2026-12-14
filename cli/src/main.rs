@@ -36,7 +36,7 @@ struct Cli {
     #[arg(long, global = true, help = "Override local relay port (default 19816)")]
     port: Option<u16>,
 
-    #[arg(long, global = true, help = "Target specific paired browser id")]
+    #[arg(long, global = true, help = "Target specific connected browser by browser_id or unambiguous name/alias (e.g. 'chrome', 'edge')")]
     browser: Option<String>,
 
     #[command(subcommand)]
@@ -69,6 +69,8 @@ enum Commands {
         wait: u64,
         #[arg(long)]
         list: bool,
+        #[arg(long, value_name = "BROWSER", help = "Set the default paired browser by browser_id or unambiguous name/alias")]
+        default: Option<String>,
         #[arg(long)]
         revoke: Option<String>,
         #[arg(long)]
@@ -377,9 +379,10 @@ async fn run_cli(
         Commands::Pair {
             wait,
             list,
+            default,
             revoke,
             json,
-        } => handle_pair(&paths, port, wait, list, revoke, json).await,
+        } => handle_pair(&paths, port, wait, list, default, revoke, json).await,
         Commands::Relay { action } => {
             handle_relay(&paths, port, custom_home.as_deref(), action).await
         }
@@ -796,9 +799,10 @@ async fn handle_status(paths: &PondPaths, port: u16, json: bool) -> Result<i32, 
             st.browsers.len()
         );
         for b in &st.browsers {
+            let tag = if b.is_default { " [default]" } else { "" };
             println!(
-                "  - {} ({}, v{})",
-                b.browser_name, b.browser_id, b.extension_version
+                "  - {} ({}, v{}){}",
+                b.browser_name, b.browser_id, b.extension_version, tag
             );
         }
     }
@@ -810,6 +814,7 @@ async fn handle_pair(
     port: u16,
     wait: u64,
     list: bool,
+    default: Option<String>,
     revoke: Option<String>,
     json: bool,
 ) -> Result<i32, String> {
@@ -825,11 +830,27 @@ async fn handle_pair(
             println!("No paired browsers yet.");
         } else {
             for b in res.browsers {
+                let tag = if b.is_default { " [default]" } else { "" };
                 println!(
-                    "{}  {} (v{}, last seen {})",
-                    b.browser_id, b.browser_name, b.extension_version, b.last_seen_at
+                    "{}  {} (v{}, last seen {}){}",
+                    b.browser_id, b.browser_name, b.extension_version, b.last_seen_at, tag
                 );
             }
+        }
+        return Ok(0);
+    }
+    if let Some(selector) = default {
+        let res = client.set_default_pair(&selector).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Default browser set to {} ({})",
+                res.browser_name, res.default_browser_id
+            );
         }
         return Ok(0);
     }

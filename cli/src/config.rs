@@ -219,6 +219,8 @@ pub struct PublicPairedBrowser {
     pub paired_at: String,
     pub last_seen_at: String,
     pub extension_version: String,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 impl From<&PairedBrowser> for PublicPairedBrowser {
@@ -229,6 +231,7 @@ impl From<&PairedBrowser> for PublicPairedBrowser {
             paired_at: item.paired_at.clone(),
             last_seen_at: item.last_seen_at.clone(),
             extension_version: item.extension_version.clone(),
+            is_default: false,
         }
     }
 }
@@ -262,6 +265,8 @@ pub enum StoreHealth {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedStore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_browser_id: Option<String>,
     pub browsers: BTreeMap<String, PairedBrowser>,
 }
 
@@ -438,12 +443,102 @@ impl PairedStore {
         Ok(())
     }
 
+    pub fn effective_default_browser_id(&self) -> Option<String> {
+        if let Some(id) = self.default_browser_id.as_deref() {
+            if self.browsers.contains_key(id) {
+                return Some(id.to_string());
+            }
+        }
+        self.browsers
+            .values()
+            .min_by(|a, b| {
+                a.paired_at
+                    .cmp(&b.paired_at)
+                    .then_with(|| a.browser_id.cmp(&b.browser_id))
+            })
+            .map(|b| b.browser_id.clone())
+    }
+
+    pub fn resolve_selector(&self, selector: &str) -> Result<String, String> {
+        let query = selector.trim();
+        if query.is_empty() {
+            return Err("Browser selector cannot be empty".to_string());
+        }
+        if self.browsers.contains_key(query) {
+            return Ok(query.to_string());
+        }
+        let needle = query.to_ascii_lowercase();
+        let exact_name: Vec<&PairedBrowser> = self
+            .browsers
+            .values()
+            .filter(|b| b.browser_name.to_ascii_lowercase() == needle)
+            .collect();
+        if exact_name.len() == 1 {
+            return Ok(exact_name[0].browser_id.clone());
+        }
+        let partial: Vec<&PairedBrowser> = self
+            .browsers
+            .values()
+            .filter(|b| {
+                b.browser_name.to_ascii_lowercase().contains(&needle)
+                    || b.browser_id.to_ascii_lowercase().starts_with(&needle)
+            })
+            .collect();
+        match partial.len() {
+            1 => Ok(partial[0].browser_id.clone()),
+            0 => {
+                let avail: Vec<String> = self
+                    .browsers
+                    .values()
+                    .map(|b| format!("{} [{}]", b.browser_name, b.browser_id))
+                    .collect();
+                Err(format!(
+                    "No paired browser matches '{query}' (paired: {}).",
+                    if avail.is_empty() {
+                        "none".to_string()
+                    } else {
+                        avail.join(", ")
+                    }
+                ))
+            }
+            _ => {
+                let matches: Vec<String> = partial
+                    .iter()
+                    .map(|b| format!("{} [{}]", b.browser_name, b.browser_id))
+                    .collect();
+                Err(format!(
+                    "Browser selector '{query}' is ambiguous (matches: {}). Pass an exact browser_id.",
+                    matches.join(", ")
+                ))
+            }
+        }
+    }
+
+    pub fn set_default(&mut self, selector: &str) -> Result<String, String> {
+        let resolved = self.resolve_selector(selector)?;
+        self.default_browser_id = Some(resolved.clone());
+        Ok(resolved)
+    }
+
     pub fn upsert(&mut self, record: PairedBrowser) {
-        self.browsers.insert(record.browser_id.clone(), record);
+        let id = record.browser_id.clone();
+        self.browsers.insert(id, record);
+        let default_valid = self
+            .default_browser_id
+            .as_deref()
+            .map(|def| self.browsers.contains_key(def))
+            .unwrap_or(false);
+        if !default_valid {
+            self.default_browser_id = self.effective_default_browser_id();
+        }
     }
 
     pub fn revoke(&mut self, browser_id: &str) -> bool {
-        self.browsers.remove(browser_id).is_some()
+        let removed = self.browsers.remove(browser_id).is_some();
+        if removed && self.default_browser_id.as_deref() == Some(browser_id) {
+            self.default_browser_id = self.effective_default_browser_id();
+        }
+        removed
     }
 }
 

@@ -27,8 +27,8 @@ use crate::config::{
 };
 use crate::protocol::{
     generate_pairing_code, normalize_pairing_code, ActivityEntry, CommandRequest, CommandResponse,
-    ConnectedBrowserInfo, ExtToRelay, PairListResponse, PairRevokeRequest, PairStartResponse,
-    RelayToExt, StatusResponse,
+    ConnectedBrowserInfo, ExtToRelay, PairDefaultRequest, PairDefaultResponse, PairListResponse,
+    PairRevokeRequest, PairStartResponse, RelayToExt, StatusResponse,
 };
 
 const MAX_PAIR_ATTEMPTS: u32 = 5;
@@ -101,6 +101,7 @@ struct RelayInnerState {
     port: RwLock<u16>,
     pending_pair: RwLock<Option<PendingPair>>,
     paired_store_lock: Mutex<()>,
+    default_browser_id: RwLock<Option<String>>,
     live_last_seen: RwLock<HashMap<String, String>>,
     browsers: RwLock<HashMap<String, ConnectedBrowser>>,
     pending_cmds: RwLock<HashMap<String, PendingCommand>>,
@@ -155,6 +156,7 @@ impl RelayInnerState {
                     browser_name: meta.browser_name,
                     extension_version: meta.extension_version,
                     connected_at: meta.connected_at,
+                    is_default: false,
                 },
                 last_active_ms: AtomicU64::new(meta.last_active_ms),
                 tx: out_tx.clone(),
@@ -178,6 +180,7 @@ fn build_router(state: SharedRelay) -> Router {
         .route("/logs", get(handle_logs))
         .route("/pair/start", post(handle_pair_start))
         .route("/pair/list", get(handle_pair_list))
+        .route("/pair/default", post(handle_pair_default))
         .route("/pair/revoke", post(handle_pair_revoke))
         .route("/cmd", post(handle_cmd))
         .route("/shutdown", post(handle_shutdown))
@@ -213,8 +216,21 @@ async fn api_auth_guard(
 
 async fn handle_status(State(state): State<SharedRelay>) -> Json<StatusResponse> {
     let port = *state.port.read().await;
+    let default_browser_id = state.default_browser_id.read().await.clone();
     let browsers_map = state.browsers.read().await;
-    let browsers = browsers_map.values().map(|b| b.info.clone()).collect();
+    let mut browsers: Vec<ConnectedBrowserInfo> = browsers_map
+        .values()
+        .map(|b| {
+            let mut info = b.info.clone();
+            info.is_default = default_browser_id.as_deref() == Some(info.browser_id.as_str());
+            info
+        })
+        .collect();
+    browsers.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.browser_id.cmp(&b.browser_id))
+    });
 
     let mut pending = state.pending_pair.write().await;
     if let Some(p) = pending.as_ref() {
@@ -228,6 +244,7 @@ async fn handle_status(State(state): State<SharedRelay>) -> Json<StatusResponse>
         relay_running: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
         port,
+        default_browser_id,
         browsers,
         pending_pair,
     })
@@ -260,12 +277,14 @@ async fn handle_pair_list(
         PairedStore::load(&state.paths.paired_browsers_path)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
+    let default_browser_id = store.effective_default_browser_id();
     let live_seen = state.live_last_seen.read().await;
     let browsers = store
         .browsers
         .values()
         .map(|rec| {
             let mut item = PublicPairedBrowser::from(rec);
+            item.is_default = default_browser_id.as_deref() == Some(rec.browser_id.as_str());
             if let Some(live_ts) = live_seen.get(&rec.browser_id) {
                 if live_ts > &item.last_seen_at {
                     item.last_seen_at = live_ts.clone();
@@ -274,25 +293,60 @@ async fn handle_pair_list(
             item
         })
         .collect();
-    Ok(Json(PairListResponse { browsers }))
+    Ok(Json(PairListResponse {
+        default_browser_id,
+        browsers,
+    }))
+}
+
+async fn handle_pair_default(
+    State(state): State<SharedRelay>,
+    Json(req): Json<PairDefaultRequest>,
+) -> Result<Json<PairDefaultResponse>, (StatusCode, String)> {
+    let (resolved_id, browser_name) = {
+        let _guard = state.paired_store_lock.lock().await;
+        let mut store = PairedStore::load(&state.paths.paired_browsers_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let resolved = store
+            .set_default(&req.browser_id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let name = store
+            .browsers
+            .get(&resolved)
+            .map(|b| b.browser_name.clone())
+            .unwrap_or_default();
+        store
+            .save(&state.paths.paired_browsers_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (resolved, name)
+    };
+    *state.default_browser_id.write().await = Some(resolved_id.clone());
+    Ok(Json(PairDefaultResponse {
+        default_browser_id: resolved_id,
+        browser_name,
+    }))
 }
 
 async fn handle_pair_revoke(
     State(state): State<SharedRelay>,
     Json(req): Json<PairRevokeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let removed = {
+    let (removed, next_default) = {
         let _guard = state.paired_store_lock.lock().await;
         let mut store = PairedStore::load(&state.paths.paired_browsers_path)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let removed = store.revoke(&req.browser_id);
+        let next_default = store.effective_default_browser_id();
         if removed {
             store
                 .save(&state.paths.paired_browsers_path)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         }
-        removed
+        (removed, next_default)
     };
+    if removed {
+        *state.default_browser_id.write().await = next_default;
+    }
     state.live_last_seen.write().await.remove(&req.browser_id);
     if let Some(mut existing) = state.browsers.write().await.remove(&req.browser_id) {
         if let Some(kick) = existing.disconnect_tx.take() {
@@ -309,36 +363,108 @@ async fn handle_shutdown(State(state): State<SharedRelay>) -> Json<serde_json::V
     Json(serde_json::json!({ "stopping": true }))
 }
 
+fn resolve_connected_browser<'a>(
+    browsers: &'a HashMap<String, ConnectedBrowser>,
+    default_browser_id: Option<&str>,
+    requested: Option<&str>,
+) -> Result<(String, &'a ConnectedBrowser), String> {
+    if browsers.is_empty() {
+        return Err(
+            "No Pond browser extension is connected. Open Chrome/Edge with Pond extension enabled and paired."
+                .to_string(),
+        );
+    }
+
+    if let Some(selector) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(b) = browsers.get(selector) {
+            return Ok((selector.to_string(), b));
+        }
+        let needle = selector.to_ascii_lowercase();
+        let exact_name: Vec<(&String, &ConnectedBrowser)> = browsers
+            .iter()
+            .filter(|(_, b)| b.info.browser_name.to_ascii_lowercase() == needle)
+            .collect();
+        if exact_name.len() == 1 {
+            return Ok((exact_name[0].0.clone(), exact_name[0].1));
+        }
+        let mut partial: Vec<(&String, &ConnectedBrowser)> = browsers
+            .iter()
+            .filter(|(id, b)| {
+                b.info.browser_name.to_ascii_lowercase().contains(&needle)
+                    || id.to_ascii_lowercase().starts_with(&needle)
+            })
+            .collect();
+        partial.sort_by(|a, b| a.0.cmp(b.0));
+        return match partial.len() {
+            1 => Ok((partial[0].0.clone(), partial[0].1)),
+            0 => {
+                let mut connected: Vec<String> = browsers
+                    .values()
+                    .map(|b| format!("{} [{}]", b.info.browser_name, b.info.browser_id))
+                    .collect();
+                connected.sort();
+                Err(format!(
+                    "Requested browser '{selector}' is not connected (connected: {}).",
+                    connected.join(", ")
+                ))
+            }
+            _ => {
+                let matches: Vec<String> = partial
+                    .iter()
+                    .map(|(_, b)| format!("{} [{}]", b.info.browser_name, b.info.browser_id))
+                    .collect();
+                Err(format!(
+                    "Requested browser '{selector}' is ambiguous (matches: {}). Pass an exact browser_id.",
+                    matches.join(", ")
+                ))
+            }
+        };
+    }
+
+    if let Some(def_id) = default_browser_id {
+        if let Some(b) = browsers.get(def_id) {
+            return Ok((def_id.to_string(), b));
+        }
+    }
+
+    let picked = browsers
+        .iter()
+        .min_by(|(id_a, a), (id_b, b)| {
+            a.info
+                .connected_at
+                .cmp(&b.info.connected_at)
+                .then_with(|| id_a.cmp(id_b))
+        })
+        .map(|(id, b)| (id.clone(), b))
+        .expect("non-empty browsers map");
+    Ok(picked)
+}
+
 async fn handle_cmd(
     State(state): State<SharedRelay>,
     Json(req): Json<CommandRequest>,
 ) -> (StatusCode, Json<CommandResponse>) {
     let started = Instant::now();
+    let default_browser_id = state.default_browser_id.read().await.clone();
     let (browser_id, conn_id, tx) = {
         let browsers = state.browsers.read().await;
-        let picked = match &req.browser_id {
-            Some(id) => browsers.get(id).map(|b| (id.clone(), b)),
-            None => browsers
-                .iter()
-                .max_by_key(|(_, b)| b.last_active_ms.load(Ordering::Relaxed))
-                .map(|(id, b)| (id.clone(), b)),
-        };
-        match picked {
-            Some((id, b)) => {
+        match resolve_connected_browser(
+            &browsers,
+            default_browser_id.as_deref(),
+            req.browser_id.as_deref(),
+        ) {
+            Ok((id, b)) => {
                 b.last_active_ms
                     .store(state.elapsed_ms(), Ordering::Relaxed);
                 (id, b.conn_id.clone(), b.tx.clone())
             }
-            None => {
+            Err(err) => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(CommandResponse {
                         ok: false,
                         result: None,
-                        error: Some(
-                            "No Pond browser extension is connected. Open Chrome/Edge with Pond extension enabled and paired."
-                                .to_string(),
-                        ),
+                        error: Some(err),
                     }),
                 )
             }
@@ -607,6 +733,7 @@ async fn authenticate_first_frame(
                     });
                     return None;
                 }
+                *state.default_browser_id.write().await = store.effective_default_browser_id();
             }
 
             let _ = out_tx.send(RelayToExt::PairOk {
@@ -725,15 +852,17 @@ pub async fn start_relay_server(
 ) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>), String> {
     let relay_token = load_or_create_relay_token(&paths).map_err(|e| e.to_string())?;
     cleanup_stale_temp_files(&paths.home_dir);
-    match PairedStore::load_with_recovery(&paths.paired_browsers_path) {
-        Ok((_, StoreLoadOutcome::RecoveredFromBackup { reason, .. })) => {
+    let initial_default_browser = match PairedStore::load_with_recovery(&paths.paired_browsers_path) {
+        Ok((store, StoreLoadOutcome::RecoveredFromBackup { reason, .. })) => {
             eprintln!("Pond relay startup: recovered paired_browsers.json from backup ({reason})");
+            store.effective_default_browser_id()
         }
-        Ok((_, StoreLoadOutcome::Clean)) => {}
+        Ok((store, StoreLoadOutcome::Clean)) => store.effective_default_browser_id(),
         Err(err) => {
             eprintln!("Pond relay startup warning: {err}");
+            None
         }
-    }
+    };
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
@@ -750,6 +879,7 @@ pub async fn start_relay_server(
         port: RwLock::new(addr.port()),
         pending_pair: RwLock::new(None),
         paired_store_lock: Mutex::new(()),
+        default_browser_id: RwLock::new(initial_default_browser),
         live_last_seen: RwLock::new(HashMap::new()),
         browsers: RwLock::new(HashMap::new()),
         pending_cmds: RwLock::new(HashMap::new()),
@@ -1734,6 +1864,192 @@ mod tests {
         );
 
         let _ = dropper.await;
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn multi_browser_selection_preserves_default_and_never_falls_back_on_explicit_target() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (chrome_id, _chrome_sec, mut chrome_tx, mut chrome_rx) =
+            pair_test_browser(addr, &token, &http, "Google Chrome", "0.2.2").await;
+        let (edge_id, _edge_sec, mut edge_tx, mut edge_rx) =
+            pair_test_browser(addr, &token, &http, "Microsoft Edge", "0.2.2").await;
+
+        // Echo browser tag back on every command
+        let c_task = tokio::spawn(async move {
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = chrome_rx.next().await {
+                if let Ok(RelayToExt::Cmd { id, params, .. }) = serde_json::from_str::<RelayToExt>(&txt) {
+                    let reply = ExtToRelay::CmdResult {
+                        id,
+                        ok: true,
+                        result: Some(serde_json::json!({ "from": "chrome", "params": params })),
+                        error: None,
+                    };
+                    let _ = chrome_tx
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            serde_json::to_string(&reply).unwrap().into(),
+                        ))
+                        .await;
+                }
+            }
+        });
+        let e_task = tokio::spawn(async move {
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = edge_rx.next().await {
+                if let Ok(RelayToExt::Cmd { id, params, .. }) = serde_json::from_str::<RelayToExt>(&txt) {
+                    let reply = ExtToRelay::CmdResult {
+                        id,
+                        ok: true,
+                        result: Some(serde_json::json!({ "from": "edge", "params": params })),
+                        error: None,
+                    };
+                    let _ = edge_tx
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            serde_json::to_string(&reply).unwrap().into(),
+                        ))
+                        .await;
+                }
+            }
+        });
+
+        // 1. Explicit alias "edge" routes strictly to Edge
+        let edge_res: CommandResponse = http
+            .post(format!("http://{addr}/api/cmd"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&CommandRequest {
+                browser_id: Some("edge".to_string()),
+                method: "tabs_list".to_string(),
+                params: serde_json::json!({}),
+                timeout_ms: Some(5_000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(edge_res.ok);
+        assert_eq!(edge_res.result.unwrap()["from"], "edge");
+
+        // 2. Unspecified browser_id MUST still route to default (Chrome), never ping-ponging to Edge!
+        let default_res: CommandResponse = http
+            .post(format!("http://{addr}/api/cmd"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&CommandRequest {
+                browser_id: None,
+                method: "tabs_list".to_string(),
+                params: serde_json::json!({}),
+                timeout_ms: Some(5_000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(default_res.ok);
+        assert_eq!(default_res.result.unwrap()["from"], "chrome");
+
+        // 3. Status reports default_browser_id == chrome_id and is_default flags accurately
+        let st: StatusResponse = http
+            .get(format!("http://{addr}/api/status"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st.default_browser_id.as_deref(), Some(chrome_id.as_str()));
+        assert!(st.browsers.iter().any(|b| b.browser_id == chrome_id && b.is_default));
+        assert!(st.browsers.iter().any(|b| b.browser_id == edge_id && !b.is_default));
+
+        // 4. Switch default via /api/pair/default using friendly alias "edge"
+        let sw: PairDefaultResponse = http
+            .post(format!("http://{addr}/api/pair/default"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&PairDefaultRequest {
+                browser_id: "edge".to_string(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sw.default_browser_id, edge_id);
+
+        let after_sw: CommandResponse = http
+            .post(format!("http://{addr}/api/cmd"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&CommandRequest {
+                browser_id: None,
+                method: "tabs_list".to_string(),
+                params: serde_json::json!({}),
+                timeout_ms: Some(5_000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(after_sw.ok);
+        assert_eq!(after_sw.result.unwrap()["from"], "edge");
+
+        // 5. Explicit request for an offline browser MUST fail loudly (never fall back to Chrome/Edge)
+        let missing: CommandResponse = http
+            .post(format!("http://{addr}/api/cmd"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&CommandRequest {
+                browser_id: Some("brave".to_string()),
+                method: "tabs_list".to_string(),
+                params: serde_json::json!({}),
+                timeout_ms: Some(5_000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!missing.ok);
+        assert!(
+            missing.error.unwrap_or_default().contains("not connected"),
+            "missing browser must report explicit error"
+        );
+
+        // 6. MCP tools/call with browser: "edge" routes strictly to Edge and strips "browser" from extension params
+        let mcp_edge = crate::mcp::handle_rpc_line(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "pond_tabs",
+                    "arguments": { "browser": "edge", "action": "list" }
+                }
+            })
+            .to_string(),
+            &paths,
+            addr.port(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mcp_edge["result"]["isError"], false);
+        let mcp_body: serde_json::Value =
+            serde_json::from_str(mcp_edge["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(mcp_body["from"], "edge");
+        assert!(mcp_body["params"].get("browser").is_none());
+
+        c_task.abort();
+        e_task.abort();
         let _ = shutdown_tx.send(());
         let _ = handle.await;
     }

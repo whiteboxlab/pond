@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::{load_or_create_relay_token, PondPaths};
 use crate::protocol::{
-    CommandRequest, CommandResponse, PairListResponse, PairRevokeRequest, PairStartResponse,
-    StatusResponse,
+    CommandRequest, CommandResponse, PairDefaultRequest, PairDefaultResponse, PairListResponse,
+    PairRevokeRequest, PairStartResponse, StatusResponse,
 };
 
 const POND_TASK_NAME: &str = "PondRelay";
@@ -328,6 +328,26 @@ impl RelayClient {
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("pair/list failed: HTTP {}", resp.status()));
+        }
+        resp.json().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn set_default_pair(&self, selector: &str) -> Result<PairDefaultResponse, String> {
+        self.ensure_relay_running().await?;
+        let resp = self
+            .http
+            .post(format!("{}/api/pair/default", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&PairDefaultRequest {
+                browser_id: selector.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("pair/default failed (HTTP {status}): {text}"));
         }
         resp.json().await.map_err(|e| e.to_string())
     }

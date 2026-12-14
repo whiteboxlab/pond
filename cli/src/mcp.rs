@@ -13,7 +13,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "pond_status",
-            "description": "Check Pond relay status and connected Chrome/Edge browsers.",
+            "description": "Check Pond relay status, default_browser_id, and all connected Chrome/Edge browsers (each tagged with is_default).",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -22,6 +22,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "browser": { "type": "string", "description": "Optional target browser: exact browser_id or unambiguous name/alias (e.g. 'chrome', 'edge'). Omit to use Pond's default browser." },
                     "action": { "type": "string", "enum": ["list", "open", "close", "adopt", "group_close"] },
                     "session": { "type": "string" },
                     "url": { "type": "string" },
@@ -44,6 +45,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "browser": { "type": "string", "description": "Optional target browser: exact browser_id or unambiguous name/alias (e.g. 'chrome', 'edge'). Omit to use Pond's default browser." },
                     "url": { "type": "string" },
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
@@ -66,6 +68,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "browser": { "type": "string", "description": "Optional target browser: exact browser_id or unambiguous name/alias (e.g. 'chrome', 'edge'). Omit to use Pond's default browser." },
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
                     "max_elements": { "type": "integer" },
@@ -81,6 +84,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "browser": { "type": "string", "description": "Optional target browser: exact browser_id or unambiguous name/alias (e.g. 'chrome', 'edge'). Omit to use Pond's default browser." },
                     "action": {
                         "type": "string",
                         "enum": [
@@ -125,6 +129,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "browser": { "type": "string", "description": "Optional target browser: exact browser_id or unambiguous name/alias (e.g. 'chrome', 'edge'). Omit to use Pond's default browser." },
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
                     "full_page": { "type": "boolean" },
@@ -141,6 +146,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "browser": { "type": "string", "description": "Optional target browser: exact browser_id or unambiguous name/alias (e.g. 'chrome', 'edge'). Omit to use Pond's default browser." },
                     "message": { "type": "string" },
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
@@ -239,7 +245,7 @@ async fn dispatch_tool(
     port: u16,
     shared_client: Option<Arc<RelayClient>>,
     name: &str,
-    args: Value,
+    mut args: Value,
 ) -> Value {
     let client = match shared_client {
         Some(c) => c,
@@ -248,6 +254,18 @@ async fn dispatch_tool(
             Err(e) => return mcp_error(e),
         },
     };
+
+    let browser = args
+        .get("browser")
+        .or_else(|| args.get("browser_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove("browser");
+        obj.remove("browser_id");
+    }
 
     match name {
         "pond_status" => match client.ensure_relay_running().await {
@@ -270,12 +288,12 @@ async fn dispatch_tool(
             );
             let timeout = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(45_000);
             if action == "open" && has_return {
-                match client.call_cmd(None, method, args, Some(timeout + 5_000)).await {
+                match client.call_cmd(browser, method, args, Some(timeout + 5_000)).await {
                     Ok(res) => mcp_text(format_nav_compound(&res)),
                     Err(e) => mcp_error(e),
                 }
             } else {
-                call_and_format(&client, method, args, Some(timeout + 5_000)).await
+                call_and_format(&client, browser, method, args, Some(timeout + 5_000)).await
             }
         }
         "pond_navigate" => {
@@ -285,17 +303,17 @@ async fn dispatch_tool(
                 Some("read" | "markdown" | "links" | "snapshot")
             );
             if has_return {
-                match client.call_cmd(None, "navigate", args, Some(timeout + 5_000)).await {
+                match client.call_cmd(browser, "navigate", args, Some(timeout + 5_000)).await {
                     Ok(res) => mcp_text(format_nav_compound(&res)),
                     Err(e) => mcp_error(e),
                 }
             } else {
-                call_and_format(&client, "navigate", args, Some(timeout + 5_000)).await
+                call_and_format(&client, browser, "navigate", args, Some(timeout + 5_000)).await
             }
         }
         "pond_snapshot" => {
             let want_json = args.get("format").and_then(|v| v.as_str()) == Some("json");
-            match client.call_cmd(None, "snapshot", args, Some(30_000)).await {
+            match client.call_cmd(browser, "snapshot", args, Some(30_000)).await {
                 Ok(res) => {
                     if want_json {
                         mcp_text(serde_json::to_string(&res).unwrap_or_default())
@@ -349,7 +367,7 @@ async fn dispatch_tool(
             };
             if action == "read" {
                 let is_links = args.get("format").and_then(|v| v.as_str()) == Some("links");
-                match client.call_cmd(None, "read", args, Some(relay_timeout)).await {
+                match client.call_cmd(browser, "read", args, Some(relay_timeout)).await {
                     Ok(res) => {
                         if is_links {
                             mcp_text(serde_json::to_string(&res).unwrap_or_default())
@@ -360,12 +378,12 @@ async fn dispatch_tool(
                     Err(e) => mcp_error(e),
                 }
             } else if action == "fetch_many" {
-                match client.call_cmd(None, "fetch_many", args, Some(relay_timeout)).await {
+                match client.call_cmd(browser, "fetch_many", args, Some(relay_timeout)).await {
                     Ok(res) => mcp_text(format_fetch_many_compact(&res)),
                     Err(e) => mcp_error(e),
                 }
             } else {
-                call_and_format(&client, &action, args, Some(relay_timeout)).await
+                call_and_format(&client, browser, &action, args, Some(relay_timeout)).await
             }
         }
         "pond_screenshot" => {
@@ -375,7 +393,7 @@ async fn dispatch_tool(
                 Some("webp") => "image/webp",
                 _ => "image/png",
             };
-            match client.call_cmd(None, "screenshot", args, Some(30_000)).await {
+            match client.call_cmd(browser, "screenshot", args, Some(30_000)).await {
                 Ok(res) => {
                     let b64 = res.get("base64").and_then(|v| v.as_str()).unwrap_or("");
                     let actual_mime = res
@@ -407,7 +425,7 @@ async fn dispatch_tool(
         }
         "pond_handoff" => {
             let timeout = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(600_000);
-            call_and_format(&client, "handoff", args, Some(timeout + 5_000)).await
+            call_and_format(&client, browser, "handoff", args, Some(timeout + 5_000)).await
         }
         other => mcp_error(format!("Unknown tool: {other}")),
     }
@@ -415,11 +433,12 @@ async fn dispatch_tool(
 
 async fn call_and_format(
     client: &RelayClient,
+    browser_id: Option<String>,
     method: &str,
     params: Value,
     timeout_ms: Option<u64>,
 ) -> Value {
-    match client.call_cmd(None, method, params, timeout_ms).await {
+    match client.call_cmd(browser_id, method, params, timeout_ms).await {
         Ok(res) => mcp_text(serde_json::to_string(&res).unwrap_or_default()),
         Err(e) => mcp_error(e),
     }
@@ -735,5 +754,21 @@ mod tests {
         )
         .await;
         assert!(notif.is_none());
+    }
+
+    #[test]
+    fn mcp_action_tools_all_expose_first_class_browser_selector() {
+        let tools = tool_definitions();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or("");
+            if name == "pond_status" {
+                continue;
+            }
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert!(
+                props.contains_key("browser"),
+                "MCP tool {name} must expose optional `browser` selector"
+            );
+        }
     }
 }

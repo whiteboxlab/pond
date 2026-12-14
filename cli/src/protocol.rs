@@ -87,6 +87,8 @@ pub struct ConnectedBrowserInfo {
     pub browser_name: String,
     pub extension_version: String,
     pub connected_at: String,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub struct StatusResponse {
     pub relay_running: bool,
     pub version: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_browser_id: Option<String>,
     pub browsers: Vec<ConnectedBrowserInfo>,
     pub pending_pair: bool,
 }
@@ -122,12 +126,25 @@ pub struct PairStartResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairListResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_browser_id: Option<String>,
     pub browsers: Vec<PublicPairedBrowser>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairRevokeRequest {
     pub browser_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairDefaultRequest {
+    pub browser_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairDefaultResponse {
+    pub default_browser_id: String,
+    pub browser_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
