@@ -192,6 +192,12 @@ node tests\e2e\run_realworld_suite.mjs  # 12 个真实公开站点回归矩阵
 
 ---
 
+## 配套上层 Skill
+
+- **[whiteboxlab/google-flow-skill](https://github.com/whiteboxlab/google-flow-skill)**：基于 Pond 自动化操控 Google Flow（0 积分 Nano Banana 3 2K/4K/8K 透明出图与原位改图 + Omni 1.2 Flash 视频生成 + 多账号自由切换）。
+
+---
+
 ## 开源协议
 
 [MIT](LICENSE) — WhiteBox (`whiteboxlab`)

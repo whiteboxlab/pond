@@ -72,6 +72,14 @@ irm https://raw.githubusercontent.com/whiteboxlab/pond/main/scripts/install.ps1 
 
 ---
 
+## 配套推荐 Skill（按需安装）
+
+若用户需要让 AI Agent 零积分自动操控 Google Flow（Nano Banana 3 生图/修图/透明抠图与 Omni 1.2 Flash 视频），可在完成上述 Pond 配对后继续安装：
+
+- **[whiteboxlab/google-flow-skill](https://github.com/whiteboxlab/google-flow-skill)**（安装说明见其 `docs/ai-install.md`）
+
+---
+
 ## 卸载与回滚
 
 ```powershell

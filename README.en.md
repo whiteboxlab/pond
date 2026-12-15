@@ -190,6 +190,12 @@ node tests\e2e\run_realworld_suite.mjs  # 12 real public website regression matr
 
 ---
 
+## Companion Skills
+
+- **[whiteboxlab/google-flow-skill](https://github.com/whiteboxlab/google-flow-skill)**: Automate Google Flow via Pond (0-credit Nano Banana 3 2K/4K/8K transparent generation & in-place editing, Omni 1.2 Flash video, and multi-account switching).
+
+---
+
 ## License
 
 [MIT](LICENSE) — WhiteBox (`whiteboxlab`)
